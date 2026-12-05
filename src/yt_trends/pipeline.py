@@ -10,7 +10,7 @@ from typing import Callable, Iterable, Protocol
 from .config import AppConfig, NicheConfig
 from .llm import JsonLlm, LlmError
 from .models import Channel, Topic, Video
-from .scoring import channel_baselines, rank_topics, score_videos, words
+from .scoring import channel_format_baselines, format_baseline_key, rank_topics, score_videos, words
 from .state import TrendState
 from .topics import (build_metadata_with_llm, cluster_by_keywords, cluster_with_llm, enrich_with_llm,
                      load_prompt)
@@ -36,7 +36,8 @@ class YouTubeApi(Protocol):
     def recent_upload_ids(self, uploads_playlist: str, max_results: int = 50) -> list[str]: ...
     def videos(self, ids: Iterable[str]) -> list[Video]: ...
     def search_recent(self, query: str, published_after: datetime, max_results: int,
-                      region_code: str | None = None, language: str | None = None) -> list[str]: ...
+                      region_code: str | None = None, language: str | None = None,
+                      video_duration: str | None = None) -> list[str]: ...
     def top_comments(self, video_id: str, max_results: int) -> list[str]: ...
 
 
@@ -90,10 +91,16 @@ def fetch_uploads(youtube: YouTubeApi, channels: Iterable[Channel]) -> dict[str,
 def _search(niche: NicheConfig, youtube: YouTubeApi, since: datetime, known: set[str]) -> list[Video]:
     """Keyword search for breakout videos outside the tracked channels."""
     found: list[str] = []
+    include_shorts = niche.include_shorts and niche.video_format != "long_form"
+    include_long = niche.include_long and niche.video_format != "shorts"
+    durations = (["short"] if include_shorts else []) + ([None] if include_long else [])
     for keyword in niche.search_keywords:
         try:
-            found += youtube.search_recent(keyword, since, niche.search_results_per_keyword,
-                                           niche.region_code, niche.language)
+            for duration in durations:
+                found += youtube.search_recent(
+                    keyword, since, niche.search_results_per_keyword,
+                    niche.region_code, niche.language, video_duration=duration,
+                )
         except QuotaExceeded as exc:
             log.warning("search stopped early: %s", exc)
             break
@@ -135,22 +142,30 @@ def run_niche(niche: NicheConfig, config: AppConfig, deps: Deps) -> NicheResult:
     store.save_snapshots(candidates.values(), now)
 
     # 3. Score videos against their own channel's normal.
-    measured_baselines = channel_baselines(uploads, now)
+    measured_baselines = channel_format_baselines(uploads, now, niche.shorts_max_duration_sec)
+    baseline_keys = {
+        format_baseline_key(channel_id, media_format)
+        for channel_id in uploads
+        for media_format in ("short", "long")
+    }
     historical_baselines = store.recent_channel_baselines(
-        uploads, since=now - timedelta(days=config.retention_days), before=now
+        baseline_keys, since=now - timedelta(days=config.retention_days), before=now
     )
     baselines = {
-        channel_id: ((current + historical_baselines[channel_id]) / 2
-                     if channel_id in historical_baselines else current)
-        for channel_id, current in measured_baselines.items()
+        key: ((current + historical_baselines[key]) / 2
+              if key in historical_baselines else current)
+        for key, current in measured_baselines.items()
     }
-    for channel_id, baseline in historical_baselines.items():
-        baselines.setdefault(channel_id, baseline)
+    for key, baseline in historical_baselines.items():
+        baselines.setdefault(key, baseline)
     store.save_channel_baselines(measured_baselines, now)
     scored = score_videos(
         candidates.values(), baselines, previous, now,
         niche.min_duration_sec, niche.video_format, niche.shorts_max_duration_sec,
         niche.velocity_weight, niche.age_decay_days,
+        include_shorts=niche.include_shorts,
+        include_long=niche.include_long,
+        shorts_weight=niche.shorts_weight,
     )
     if not scored:
         kind = "long-form " if niche.video_format == "long_form" else (

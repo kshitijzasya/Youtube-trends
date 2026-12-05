@@ -11,7 +11,8 @@ from conftest import FakeResponse, FakeSession
 
 
 @pytest.mark.parametrize("iso,seconds", [
-    ("PT1H2M3S", 3723), ("PT45S", 45), ("PT10M", 600), ("P1DT1S", 86401), ("P0D", 0), ("", 0), (None, 0),
+    ("PT1H2M3S", 3723), ("PT45S", 45), ("PT2M30S", 150), ("PT12M", 720),
+    ("PT10M", 600), ("P1DT1S", 86401), ("P0D", 0), ("", 0), (None, 0),
     ("garbage", 0),
 ])
 def test_parse_duration(iso, seconds):
@@ -39,6 +40,16 @@ def test_search_costs_100_units_and_budget_is_enforced():
     with pytest.raises(QuotaExceeded):
         client.search_recent("q", datetime(2026, 1, 1, tzinfo=timezone.utc), 5)
     assert len(session.requests) == 1  # second call never sent
+
+
+def test_search_can_request_short_duration_candidates():
+    session = FakeSession(FakeResponse(payload={"items": [{"id": {"videoId": "short1"}}]}))
+    client = YouTubeClient("KEY", quota_budget=100, session=session)
+
+    assert client.search_recent(
+        "missile test", datetime(2026, 1, 1, tzinfo=timezone.utc), 5, video_duration="short"
+    ) == ["short1"]
+    assert session.requests[0][2]["params"]["videoDuration"] == "short"
 
 
 def test_network_error_does_not_leak_api_key():

@@ -53,8 +53,10 @@ class FakeYouTube:
         self.units_used += 1
         return [self._videos[i] for i in ids if i in self._videos]
 
-    def search_recent(self, query, published_after, max_results, region_code=None, language=None):
+    def search_recent(self, query, published_after, max_results, region_code=None, language=None,
+                      video_duration=None):
         self.units_used += 100
+        self.calls.append(f"search:{query}:{video_duration or 'all'}")
         return [v.id for v in self._search.get(query, []) if v.published_at >= published_after][:max_results]
 
     def top_comments(self, video_id, max_results):

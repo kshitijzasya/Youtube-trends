@@ -49,9 +49,34 @@ def channel_baselines(uploads_by_channel: Mapping[str, Iterable[Video]], now: da
     return baselines
 
 
+def format_baseline_key(channel_id: str, media_format: str) -> str:
+    """Stable storage key for a channel's format-specific view baseline."""
+    return f"{channel_id}::{media_format}"
+
+
+def channel_format_baselines(uploads_by_channel: Mapping[str, Iterable[Video]], now: datetime,
+                             shorts_max_duration_sec: int = 180) -> dict[str, float]:
+    """Compute independent channel medians for Shorts and long-form uploads."""
+    baselines: dict[str, float] = {}
+    for channel_id, channel_uploads in uploads_by_channel.items():
+        uploads = list(channel_uploads)
+        for media_format, matches in (
+            ("short", [v for v in uploads if 0 < v.duration_sec <= shorts_max_duration_sec]),
+            ("long", [v for v in uploads if v.duration_sec > shorts_max_duration_sec]),
+        ):
+            settled = [
+                v.views for v in matches
+                if timedelta(days=7) <= now - v.published_at <= timedelta(days=90)
+            ]
+            values = settled if len(settled) >= 3 else [v.views for v in matches]
+            if values:
+                baselines[format_baseline_key(channel_id, media_format)] = float(median(values))
+    return baselines
+
+
 def score_video(video: Video, baseline: float, previous: Snapshot | None, now: datetime,
                 velocity_weight: float = 0.55, age_decay_days: float = 7.0,
-                shorts_max_duration_sec: int = 180) -> ScoredVideo:
+                shorts_max_duration_sec: int = 180, shorts_weight: float = 1.0) -> ScoredVideo:
     """Score one video against its channel's normal.
 
     - outlier: total views / typical video views ("3x their usual").
@@ -77,27 +102,51 @@ def score_video(video: Video, baseline: float, previous: Snapshot | None, now: d
     velocity = pace * age_decay
     relative_signal = math.log1p(outlier)
     velocity_signal = math.log1p(velocity)
+    is_short = 0 < video.duration_sec <= shorts_max_duration_sec
+    media_format = "short" if is_short else "long" if video.duration_sec > shorts_max_duration_sec else "unknown"
     score = (1 - velocity_weight) * relative_signal + velocity_weight * velocity_signal
+    if is_short:
+        score *= shorts_weight
     return ScoredVideo(video=video, outlier=outlier, views_24h=views_24h,
                        has_history=has_history, pace=pace, score=score,
                        views_per_day=views_24h, age_decay=age_decay, velocity=velocity,
-                       content_type=("shorts" if 0 < video.duration_sec <= shorts_max_duration_sec else
-                                     "long_form" if video.duration_sec > shorts_max_duration_sec else "unknown"))
+                       content_type=("shorts" if is_short else
+                                     "long_form" if media_format == "long" else "unknown"),
+                       is_short=is_short, media_format=media_format)
 
 
 def score_videos(candidates: Iterable[Video], baselines: Mapping[str, float],
                  previous: Mapping[str, Snapshot], now: datetime, min_duration_sec: int,
                  video_format: str = "all", shorts_max_duration_sec: int = 180,
-                 velocity_weight: float = 0.55, age_decay_days: float = 7.0) -> list[ScoredVideo]:
+                 velocity_weight: float = 0.55, age_decay_days: float = 7.0,
+                 include_shorts: bool = True, include_long: bool = True,
+                 shorts_weight: float = 1.0) -> list[ScoredVideo]:
     """Score videos after applying the duration and optional Shorts/long-form filters."""
+    def format_allowed(video: Video) -> bool:
+        is_short = 0 < video.duration_sec <= shorts_max_duration_sec
+        is_long = video.duration_sec > shorts_max_duration_sec
+        if video_format == "shorts":
+            return include_shorts and is_short
+        if video_format == "long_form":
+            return include_long and is_long
+        return (include_shorts and is_short) or (include_long and is_long)
+
     scored = [
-        score_video(v, baselines.get(v.channel_id, 0.0), previous.get(v.id), now,
-                    velocity_weight, age_decay_days, shorts_max_duration_sec)
+        score_video(
+            v,
+            baselines.get(
+                format_baseline_key(
+                    v.channel_id,
+                    "short" if 0 < v.duration_sec <= shorts_max_duration_sec else "long",
+                ),
+                baselines.get(v.channel_id, 0.0),
+            ),
+            previous.get(v.id), now, velocity_weight, age_decay_days,
+            shorts_max_duration_sec, shorts_weight,
+        )
         for v in candidates
         if v.duration_sec >= min_duration_sec
-        and (video_format == "all"
-             or (video_format == "shorts" and 0 < v.duration_sec <= shorts_max_duration_sec)
-             or (video_format == "long_form" and v.duration_sec > shorts_max_duration_sec))
+        and format_allowed(v)
     ]
     return sorted(scored, key=lambda s: s.score, reverse=True)
 

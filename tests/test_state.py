@@ -55,7 +55,10 @@ def test_channel_baseline_history_returns_recent_median(tmp_path, now):
 
 def test_reports_are_replaceable_and_queryable_for_dedup(tmp_path, now):
     state = JsonStateStore(tmp_path / "state.json")
-    video = ScoredVideo(make_video("v1", title="F-35 production"), 2, 100, True, 1, 1)
+    video = ScoredVideo(
+        make_video("v1", title="F-35 production", duration=45), 2, 100, True, 1, 1,
+        content_type="shorts", is_short=True, media_format="short",
+    )
     topic = Topic("F-35 production", ["fighter"], [video], details={"short_hook": "Hook"})
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     today = now.strftime("%Y-%m-%d")
@@ -70,7 +73,10 @@ def test_reports_are_replaceable_and_queryable_for_dedup(tmp_path, now):
     saved = json.loads((tmp_path / "state.json").read_text())
     assert len(saved["reports"]) == 2
     assert saved["reports"][-1]["topics"][0]["details"]["short_hook"] == "Hook"
-    assert saved["reports"][-1]["topics"][0]["evidence"][0]["content_type"] == "unknown"
+    evidence = saved["reports"][-1]["topics"][0]["evidence"][0]
+    assert evidence["content_type"] == "shorts"
+    assert evidence["is_short"] is True
+    assert evidence["media_format"] == "short"
 
 
 def test_prune_removes_expired_snapshots_baselines_and_reports(tmp_path, now):

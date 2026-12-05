@@ -37,7 +37,7 @@ niches:
       - "@OddFrameFilms67"
       - "@ZeihanonGeopolitics"
       - "@DDIndia"
-    search_keywords:                       # each keyword costs 100 quota units per run
+    search_keywords:                       # each keyword costs 100 units per query; Shorts adds a targeted query
       - "military technology"
       - "missile system"
       - "fighter aircraft"
@@ -47,9 +47,12 @@ niches:
     lookback_hours: 48                     # only videos published within this window are candidates
     topics: 5                              # topics posted to Slack
     candidate_videos: 15                   # best-scoring videos sent to the LLM for clustering
-    min_duration_sec: 10                   # 0 = include Shorts
-    video_format: all                      # all, shorts (<= shorts_max_duration_sec), or long_form
-    shorts_max_duration_sec: 180           # duration-based Shorts heuristic; YouTube API has no Shorts flag
+    min_duration_sec: 1                    # keep valid very-short uploads
+    video_format: all                      # legacy selector; include_shorts/include_long control both formats
+    include_shorts: true
+    include_long: true
+    shorts_max_duration_sec: 180           # exact duration cutoff; search.list's short filter is broader (<4 min)
+    shorts_weight: 1.15                    # ranking multiplier to keep Shorts visible beside long-form
     velocity_weight: 0.55                  # relative weight of recent views velocity vs channel outlier
     age_decay_days: 7                      # e-folding age in days for the exponential velocity decay
     search_results_per_keyword: 15

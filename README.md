@@ -68,8 +68,10 @@ Every option is commented in the file. The ones that change results most:
 | `search_keywords` | finds breakout videos from channels you don't track (100 units each) |
 | `lookback_hours` | 48 = very fresh, 168 = weekly view |
 | `min_duration_sec` | minimum duration; combine with `video_format` to filter content type |
-| `video_format` | `all`, `shorts`, or `long_form`; Shorts are estimated from duration |
-| `shorts_max_duration_sec` | duration boundary for the Shorts heuristic (default `180`) |
+| `video_format` | Legacy selector: `all`, `shorts`, or `long_form` |
+| `include_shorts` / `include_long` | Independently include each format; Shorts also use `search.list`'s `videoDuration=short` |
+| `shorts_max_duration_sec` | Exact Shorts classification cutoff (default `180` seconds); YouTube search's `short` filter is broader |
+| `shorts_weight` | Multiplier on Shorts video scores so they can be prioritized beside long-form |
 | `velocity_weight` | balance between channel-relative outlier performance and recent velocity (`0`–`1`) |
 | `age_decay_days` | older videos' velocity is smoothly reduced with an exponential age decay |
 | `settings.state_path` | JSON history file (default `data/trend_state.json`) |
@@ -82,6 +84,10 @@ For defense coverage, use a niche name such as `2BitDefence` and specific search
 platform names, weapons systems, tests/deals, and geopolitical events. The clustering prompt asks
 Gemini to keep distinct platforms and flashpoints separate; the keyword fallback prefers repeated
 specific phrases over generic military terms.
+The shipped `2BitDefence` settings include Shorts and long-form, score them against separate channel
+baselines, and give Shorts a small ranking boost. Slack labels each example's format and highlights a
+Shorts inspiration pick; Gemini also supplies a Short hook/angle when available. Shorts are classified
+by duration because YouTube's API does not expose a definitive Shorts flag.
 
 To track more niches, add another block under `niches:`. Give it its own `slack_webhook_env` if it should post to a different channel.
 

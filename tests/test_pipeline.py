@@ -75,6 +75,8 @@ def test_full_run_with_llm(state, now):
     assert result.stats["clustered_by"] == "fake"
     assert result.stats["history"] is False
     assert result.stats["searched_videos"] == 1
+    assert "search:crypto:short" in yt.calls
+    assert "search:crypto:all" in yt.calls
     assert "b2" not in {v.video.id for t in result.topics for v in t.videos}  # Short filtered
     assert all(sv.top_comments for t in result.topics for sv in t.videos)
     assert state.channel_id_for_handle("@alpha") == "UCa"

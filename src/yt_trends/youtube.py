@@ -146,7 +146,8 @@ class YouTubeClient:
         return result
 
     def search_recent(self, query: str, published_after: datetime, max_results: int,
-                      region_code: str | None = None, language: str | None = None) -> list[str]:
+                      region_code: str | None = None, language: str | None = None,
+                      video_duration: str | None = None) -> list[str]:
         """Most-viewed video ids for a keyword published after a time (100 units)."""
         data = self._get("search", {
             "part": "id",
@@ -157,6 +158,7 @@ class YouTubeClient:
             "maxResults": max_results,
             "regionCode": region_code,
             "relevanceLanguage": language,
+            "videoDuration": video_duration,
         })
         return [i["id"]["videoId"] for i in data.get("items") or [] if i.get("id", {}).get("videoId")]
 

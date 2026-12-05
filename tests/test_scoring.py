@@ -5,7 +5,8 @@ import pytest
 
 from yt_trends.config import Weights
 from yt_trends.models import Snapshot, Topic
-from yt_trends.scoring import channel_baselines, rank_topics, score_video, score_videos, tokens
+from yt_trends.scoring import (channel_baselines, channel_format_baselines, format_baseline_key,
+                               rank_topics, score_video, score_videos, tokens)
 
 from conftest import make_video
 
@@ -24,6 +25,22 @@ def test_baseline_uses_settled_uploads(now):
 def test_baseline_falls_back_to_all_uploads(now):
     uploads = {"UCa": [make_video("a", views=100, age_hours=5), make_video("b", views=300, age_hours=5)]}
     assert channel_baselines(uploads, now) == {"UCa": 200.0}
+
+
+def test_short_and_long_uploads_use_independent_baselines(now):
+    uploads = {"UCa": [
+        make_video("s1", views=100, age_hours=24 * 10, duration=30),
+        make_video("s2", views=200, age_hours=24 * 20, duration=45),
+        make_video("s3", views=300, age_hours=24 * 30, duration=60),
+        make_video("l1", views=10000, age_hours=24 * 10, duration=300),
+        make_video("l2", views=20000, age_hours=24 * 20, duration=600),
+        make_video("l3", views=30000, age_hours=24 * 30, duration=1200),
+    ]}
+
+    baselines = channel_format_baselines(uploads, now, shorts_max_duration_sec=180)
+
+    assert baselines[format_baseline_key("UCa", "short")] == 200
+    assert baselines[format_baseline_key("UCa", "long")] == 20000
 
 
 def test_growth_uses_snapshot_delta_when_available(now):
@@ -82,8 +99,28 @@ def test_video_format_filter_uses_configured_duration_boundary(now):
 
     assert [sv.video.id for sv in shorts] == ["short"]
     assert shorts[0].content_type == "shorts"
+    assert shorts[0].is_short and shorts[0].media_format == "short"
     assert [sv.video.id for sv in long_form] == ["long"]
     assert long_form[0].content_type == "long_form"
+    assert not long_form[0].is_short and long_form[0].media_format == "long"
+
+
+def test_format_inclusion_flags_and_shorts_weight(now):
+    videos = [make_video("short", views=1000, duration=90), make_video("long", views=1000, duration=240)]
+    shorts_only = score_videos(
+        videos, {}, {}, now, min_duration_sec=1, include_shorts=True, include_long=False
+    )
+    long_only = score_videos(
+        videos, {}, {}, now, min_duration_sec=1, include_shorts=False, include_long=True
+    )
+    boosted = score_videos(
+        videos[:1], {}, {}, now, min_duration_sec=1, shorts_weight=1.2
+    )
+    normal = score_videos(videos[:1], {}, {}, now, min_duration_sec=1)
+
+    assert [sv.media_format for sv in shorts_only] == ["short"]
+    assert [sv.media_format for sv in long_only] == ["long"]
+    assert boosted[0].score == pytest.approx(normal[0].score * 1.2)
 
 
 def _topic(title, channel_ids, score):

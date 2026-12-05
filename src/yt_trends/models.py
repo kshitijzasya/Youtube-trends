@@ -60,6 +60,8 @@ class ScoredVideo:
     age_decay: float = 1.0
     velocity: float = 0.0
     content_type: str = "unknown"
+    is_short: bool = False
+    media_format: str = "unknown"
 
 
 @dataclass

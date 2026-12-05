@@ -167,6 +167,8 @@ class JsonStateStore:
                 "velocity": round(sv.velocity, 3),
                 "age_decay": round(sv.age_decay, 3),
                 "content_type": sv.content_type,
+                "is_short": sv.is_short,
+                "media_format": sv.media_format,
             } for sv in topic.videos[:EVIDENCE_VIDEOS]]
             records.append({
                 "rank": rank,

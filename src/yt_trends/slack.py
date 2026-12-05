@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import requests
 
-from .models import Topic
+from .models import ScoredVideo, Topic
 
 SECTION_LIMIT = 2900  # Slack hard limit is 3000 chars per text field
 BLOCK_LIMIT = 50      # Slack hard limit on blocks per message
@@ -26,6 +26,14 @@ def _bullets(label: str, items: list[str]) -> list[str]:
 def _badge(topic: Topic) -> str:
     """NEW / ONGOING marker."""
     return "🆕 NEW" if topic.is_new else "🔁 ONGOING"
+
+
+def _format_label(video: ScoredVideo) -> str:
+    if video.is_short or video.media_format == "short" or video.content_type == "shorts":
+        return "YouTube Short"
+    if video.media_format == "long" or video.content_type == "long_form":
+        return "Long-form"
+    return "Format unknown"
 
 
 def _tag_list(tags: list[dict]) -> str:
@@ -66,6 +74,12 @@ def build_message(niche: str, run_date: str, topics: list[Topic], stats: dict) -
         lines += _bullets("Video angles", d.get("video_angles", []))
         lines += _bullets("Title ideas", d.get("title_ideas", []))
         lines += _bullets("Viewers are asking", d.get("audience_questions", []))
+        if niche.casefold() == "2bitdefence":
+            short_pick = next((sv for sv in topic.videos if _format_label(sv) == "YouTube Short"), None)
+            if short_pick:
+                lines.append(
+                    f"*Shorts inspiration:* <{short_pick.video.url}|{esc(short_pick.video.title[:100])}>"
+                )
         if d.get("short_hook"):
             lines.append(f"*Short hook / angle:* _{esc(d['short_hook'])}_")
         lines.append(
@@ -82,7 +96,7 @@ def build_message(niche: str, run_date: str, topics: list[Topic], stats: dict) -
                            "text": {"type": "mrkdwn", "text": "\n".join(meta_lines)[:SECTION_LIMIT]}})
 
         evidence = "\n".join(
-            f"• <{sv.video.url}|{esc(sv.video.title[:55])}> ({sv.content_type.replace('_', '-')}) — "
+            f"• <{sv.video.url}|{esc(sv.video.title[:55])}> ({_format_label(sv)}) — "
             f"{esc(sv.video.channel_title)} · "
             f"{sv.video.views:,} views · {sv.views_per_day:,.0f}/day · {sv.outlier:.1f}× channel baseline"
             f" · decay {sv.age_decay:.2f}"
@@ -128,7 +142,7 @@ def render_text(niche: str, run_date: str, topics: list[Topic], stats: dict) -> 
         for item in meta.get("thumbnail_text", []):
             out.append(f"   thumbnail_text: {item}")
         for sv in topic.videos[:3]:
-            out.append(f"   - {sv.video.title} | {sv.content_type} | {sv.video.channel_title} | "
+            out.append(f"   - {sv.video.title} | {_format_label(sv)} | {sv.video.channel_title} | "
                        f"{sv.video.views:,} views | {sv.views_per_day:,.0f}/day | "
                        f"{sv.outlier:.1f}x | decay={sv.age_decay:.2f} | {sv.video.url}")
     out.append(f"\nstats: {stats}")

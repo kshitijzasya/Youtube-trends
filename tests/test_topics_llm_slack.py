@@ -275,10 +275,16 @@ def test_message_shows_metadata_with_search_marker():
 
 
 def test_message_shows_velocity_evidence_repeat_signal_and_hook():
-    video = make_video("platform", title="S-400 test", views=12345)
+    video = make_video("platform", title="S-400 test", views=12345, duration=45)
     scored = ScoredVideo(video, 2.5, 720, True, 1.5, 1.8,
-                         views_per_day=720, age_decay=0.8, velocity=1.2)
-    topic = Topic("S-400 test", ["S-400"], [scored], performance=1.8, coverage=1,
+                         views_per_day=720, age_decay=0.8, velocity=1.2,
+                         content_type="shorts", is_short=True, media_format="short")
+    long_video = ScoredVideo(
+        make_video("long-platform", title="S-400 analysis", views=9000, duration=900),
+        1.5, 500, True, 1.2, 1.4,
+        content_type="long_form", is_short=False, media_format="long",
+    )
+    topic = Topic("S-400 test", ["S-400"], [scored, long_video], performance=1.8, coverage=2,
                   novelty=0.2, search_demand=0.75, velocity=1.2, repeat_similarity=0.8)
     topic.details = {"short_hook": "What did the test prove?"}
 
@@ -294,6 +300,9 @@ def test_message_shows_velocity_evidence_repeat_signal_and_hook():
     assert "velocity 1.20× channel pace" in blocks_text
     assert "12,345 views" in blocks_text and "Channel UCa" in blocks_text
     assert "Repeat match:* 80%" in blocks_text
+    assert "YouTube Short" in blocks_text
+    assert "Long-form" in blocks_text
+    assert "Shorts inspiration" in blocks_text
     assert "short_hook: What did the test prove?" in text
 
 

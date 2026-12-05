@@ -15,9 +15,22 @@ def write(tmp_path, text):
 
 
 def test_shipped_config_is_valid():
-    """config.yaml is user-edited, so only check that it loads and validates, not specific values."""
+    """The shipped 2BitDefence settings enable and weight both media formats."""
     config = load_config(ROOT / "config.yaml")
     assert config.niches
+    defence = next(niche for niche in config.niches if niche.name == "2BitDefence")
+    assert defence.video_format == "all"
+    assert defence.include_shorts and defence.include_long
+    assert defence.shorts_weight > 1
+    assert defence.min_duration_sec == 1
+
+
+def test_at_least_one_media_format_must_be_enabled(tmp_path):
+    with pytest.raises(ConfigError, match="at least one"):
+        load_config(write(
+            tmp_path, "niches:\n  - name: x\n    search_keywords: [defense]\n"
+                     "    include_shorts: false\n    include_long: false\n"
+        ))
 
 
 def test_unknown_key_is_rejected(tmp_path):

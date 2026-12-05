@@ -39,7 +39,10 @@ class NicheConfig:
     candidate_videos: int = 40
     min_duration_sec: int = 61
     video_format: str = "all"
+    include_shorts: bool = True
+    include_long: bool = True
     shorts_max_duration_sec: int = 180
+    shorts_weight: float = 1.15
     velocity_weight: float = 0.55
     age_decay_days: float = 7.0
     search_results_per_keyword: int = 15
@@ -127,9 +130,17 @@ def _parse_niche(raw: Mapping, index: int) -> NicheConfig:
         raise ConfigError(f"{context}: lookback_hours and candidate_videos must be positive")
     if not isinstance(niche.video_format, str) or niche.video_format not in {"all", "shorts", "long_form"}:
         raise ConfigError(f"{context}: video_format must be all, shorts, or long_form")
+    if not isinstance(niche.include_shorts, bool) or not isinstance(niche.include_long, bool):
+        raise ConfigError(f"{context}: include_shorts and include_long must be booleans")
+    if not niche.include_shorts and not niche.include_long:
+        raise ConfigError(f"{context}: at least one of include_shorts or include_long must be true")
     if (not isinstance(niche.shorts_max_duration_sec, int) or isinstance(niche.shorts_max_duration_sec, bool)
             or niche.shorts_max_duration_sec < 1):
         raise ConfigError(f"{context}: shorts_max_duration_sec must be positive")
+    if (not isinstance(niche.shorts_weight, (int, float))
+            or isinstance(niche.shorts_weight, bool)
+            or not math.isfinite(niche.shorts_weight) or niche.shorts_weight < 0):
+        raise ConfigError(f"{context}: shorts_weight must be a non-negative number")
     if (not isinstance(niche.velocity_weight, (int, float))
             or isinstance(niche.velocity_weight, bool)
             or not math.isfinite(niche.velocity_weight) or not 0 <= niche.velocity_weight <= 1):
