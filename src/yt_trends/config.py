@@ -1,8 +1,8 @@
 """Configuration loading: YAML for behaviour, environment variables for secrets."""
 from __future__ import annotations
 
+import math
 import os
-import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Mapping
@@ -38,6 +38,10 @@ class NicheConfig:
     topics: int = 5
     candidate_videos: int = 40
     min_duration_sec: int = 61
+    video_format: str = "all"
+    shorts_max_duration_sec: int = 180
+    velocity_weight: float = 0.55
+    age_decay_days: float = 7.0
     search_results_per_keyword: int = 15
     max_discovered_channels: int = 30
     comments_per_video: int = 10
@@ -64,11 +68,10 @@ class AppConfig:
 
     niches: tuple[NicheConfig, ...]
     llm: LlmConfig
-    db_path: Path
-    db_schema: str = "yt_trends"
+    state_path: Path = Path("data/trend_state.json")
     quota_budget: int = 8000
-    novelty_days: int = 7
-    retention_days: int = 120
+    dedup_days: int = 7
+    retention_days: int = 14
 
 
 @dataclass(frozen=True)
@@ -78,7 +81,6 @@ class Secrets:
     youtube_api_key: str
     gemini_api_key: str | None = None
     groq_api_key: str | None = None
-    database_url: str | None = None
 
     @staticmethod
     def from_env(env: Mapping[str, str] = os.environ) -> "Secrets":
@@ -90,7 +92,6 @@ class Secrets:
             youtube_api_key=youtube,
             gemini_api_key=env.get("GEMINI_API_KEY", "").strip() or None,
             groq_api_key=env.get("GROQ_API_KEY", "").strip() or None,
-            database_url=env.get("DATABASE_URL", "").strip() or None,
         )
 
 
@@ -124,6 +125,19 @@ def _parse_niche(raw: Mapping, index: int) -> NicheConfig:
         raise ConfigError(f"{context}: topics must be between 1 and {MAX_TOPICS}")
     if niche.lookback_hours < 1 or niche.candidate_videos < 1:
         raise ConfigError(f"{context}: lookback_hours and candidate_videos must be positive")
+    if not isinstance(niche.video_format, str) or niche.video_format not in {"all", "shorts", "long_form"}:
+        raise ConfigError(f"{context}: video_format must be all, shorts, or long_form")
+    if (not isinstance(niche.shorts_max_duration_sec, int) or isinstance(niche.shorts_max_duration_sec, bool)
+            or niche.shorts_max_duration_sec < 1):
+        raise ConfigError(f"{context}: shorts_max_duration_sec must be positive")
+    if (not isinstance(niche.velocity_weight, (int, float))
+            or isinstance(niche.velocity_weight, bool)
+            or not math.isfinite(niche.velocity_weight) or not 0 <= niche.velocity_weight <= 1):
+        raise ConfigError(f"{context}: velocity_weight must be between 0 and 1")
+    if (not isinstance(niche.age_decay_days, (int, float))
+            or isinstance(niche.age_decay_days, bool)
+            or not math.isfinite(niche.age_decay_days) or niche.age_decay_days <= 0):
+        raise ConfigError(f"{context}: age_decay_days must be positive")
     if not 1 <= niche.search_results_per_keyword <= 50:
         raise ConfigError(f"{context}: search_results_per_keyword must be between 1 and 50")
     if any(getattr(niche.weights, f.name) < 0 for f in fields(Weights)):
@@ -140,6 +154,18 @@ def load_config(path: str | Path) -> AppConfig:
         raise ConfigError(f"config file not found: {path}") from exc
 
     settings = dict(raw.get("settings") or {})
+    # Ignore obsolete DB settings from older config files; JSON is the only daily state backend.
+    settings.pop("db_path", None)
+    settings.pop("db_schema", None)
+    legacy_novelty_days = settings.pop("novelty_days", 7)
+    settings.setdefault("dedup_days", legacy_novelty_days)
+    settings.setdefault("retention_days", 14)
+    if (not isinstance(settings["dedup_days"], int) or isinstance(settings["dedup_days"], bool)
+            or settings["dedup_days"] < 1):
+        raise ConfigError("settings.dedup_days must be positive")
+    if (not isinstance(settings["retention_days"], int) or isinstance(settings["retention_days"], bool)
+            or settings["retention_days"] < settings["dedup_days"]):
+        raise ConfigError("settings.retention_days must be an integer at least as large as dedup_days")
     llm_raw = dict(raw.get("llm") or {})
     for key in ("providers", "gemini_fallback_models"):
         if key in llm_raw:
@@ -156,8 +182,9 @@ def load_config(path: str | Path) -> AppConfig:
     if len(names) != len(set(names)):
         raise ConfigError("niche names must be unique")
 
-    settings["db_path"] = Path(settings.get("db_path", "data/trends.db"))
+    state_path = settings.get("state_path", "data/trend_state.json")
+    if not isinstance(state_path, (str, Path)) or not str(state_path).strip():
+        raise ConfigError("settings.state_path must be a non-empty path")
+    settings["state_path"] = Path(state_path)
     config = _build(AppConfig, {**settings, "niches": niches, "llm": llm}, "settings")
-    if not re.match(r"^[a-z_][a-z0-9_]{0,62}$", config.db_schema):
-        raise ConfigError("settings.db_schema: use lowercase letters, digits and _ only")
     return config

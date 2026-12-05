@@ -18,13 +18,15 @@ STOPWORDS = frozenset((
     "a an the and or of to in on for with is are was were how why what when who i you my your "
     "this that it its vs from at by be we our us new best top ever just get got will can do does "
     "did not no yes all any more most very so than then into about over after before up down out "
-    "video videos youtube watch full part episode ep official live"
+    "video videos youtube watch full part episode ep official live defense defence military "
+    "geopolitics war news update system systems technology army navy airforce forces explained"
 ).split())
 
 
 def words(text: str) -> list[str]:
-    """Lowercase content words in order (len > 2, no stopwords)."""
-    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in STOPWORDS]
+    """Lowercase content tokens, preserving common hyphenated platform designations."""
+    return [w for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
+            if len(w) > 2 and w not in STOPWORDS]
 
 
 def tokens(text: str) -> set[str]:
@@ -47,13 +49,16 @@ def channel_baselines(uploads_by_channel: Mapping[str, Iterable[Video]], now: da
     return baselines
 
 
-def score_video(video: Video, baseline: float, previous: Snapshot | None, now: datetime) -> ScoredVideo:
+def score_video(video: Video, baseline: float, previous: Snapshot | None, now: datetime,
+                velocity_weight: float = 0.55, age_decay_days: float = 7.0,
+                shorts_max_duration_sec: int = 180) -> ScoredVideo:
     """Score one video against its channel's normal.
 
     - outlier: total views / typical video views ("3x their usual").
     - views_24h: real growth since the last snapshot (scaled to 24h) when history exists,
       otherwise the lifetime daily average (age clamped to >= 24h so new uploads aren't extrapolated).
     - pace: views_24h / (typical views / 7), i.e. today's gain vs a typical video's first-week daily rate.
+    - velocity: pace reduced smoothly with age, so fresh breakouts can outrank slow-aging videos.
     """
     baseline = max(baseline, MIN_BASELINE_VIEWS)
     age_hours = max((now - video.published_at).total_seconds() / 3600, 0.0)
@@ -68,18 +73,31 @@ def score_video(video: Video, baseline: float, previous: Snapshot | None, now: d
 
     outlier = video.views / baseline
     pace = views_24h / (baseline / 7)
-    score = 0.5 * math.log1p(outlier) + 0.5 * math.log1p(pace)
+    age_decay = math.exp(-age_hours / (age_decay_days * 24))
+    velocity = pace * age_decay
+    relative_signal = math.log1p(outlier)
+    velocity_signal = math.log1p(velocity)
+    score = (1 - velocity_weight) * relative_signal + velocity_weight * velocity_signal
     return ScoredVideo(video=video, outlier=outlier, views_24h=views_24h,
-                       has_history=has_history, pace=pace, score=score)
+                       has_history=has_history, pace=pace, score=score,
+                       views_per_day=views_24h, age_decay=age_decay, velocity=velocity,
+                       content_type=("shorts" if 0 < video.duration_sec <= shorts_max_duration_sec else
+                                     "long_form" if video.duration_sec > shorts_max_duration_sec else "unknown"))
 
 
 def score_videos(candidates: Iterable[Video], baselines: Mapping[str, float],
-                 previous: Mapping[str, Snapshot], now: datetime, min_duration_sec: int) -> list[ScoredVideo]:
-    """Score candidates (skipping Shorts below min_duration_sec), best first."""
+                 previous: Mapping[str, Snapshot], now: datetime, min_duration_sec: int,
+                 video_format: str = "all", shorts_max_duration_sec: int = 180,
+                 velocity_weight: float = 0.55, age_decay_days: float = 7.0) -> list[ScoredVideo]:
+    """Score videos after applying the duration and optional Shorts/long-form filters."""
     scored = [
-        score_video(v, baselines.get(v.channel_id, 0.0), previous.get(v.id), now)
+        score_video(v, baselines.get(v.channel_id, 0.0), previous.get(v.id), now,
+                    velocity_weight, age_decay_days, shorts_max_duration_sec)
         for v in candidates
         if v.duration_sec >= min_duration_sec
+        and (video_format == "all"
+             or (video_format == "shorts" and 0 < v.duration_sec <= shorts_max_duration_sec)
+             or (video_format == "long_form" and v.duration_sec > shorts_max_duration_sec))
     ]
     return sorted(scored, key=lambda s: s.score, reverse=True)
 
@@ -110,10 +128,21 @@ def rank_topics(topics: list[Topic], weights: Weights, recent_topics: Iterable[I
     for topic in topics:
         best = sorted((sv.score for sv in topic.videos), reverse=True)[:3]
         topic.performance = sum(best) / len(best) if best else 0.0
+        best_velocity = sorted((sv.velocity for sv in topic.videos), reverse=True)[:3]
+        topic.velocity = sum(best_velocity) / len(best_velocity) if best_velocity else 0.0
         topic.coverage = len({sv.video.channel_id for sv in topic.videos})
 
         topic_tokens = tokens(" ".join([topic.title, *topic.keywords]))
-        similarity = max((_jaccard(topic_tokens, past) for past in history), default=0.0)
+        # Containment catches the same named platform/event even when this run has
+        # different supporting keywords; Jaccard still distinguishes broad overlap.
+        similarity = max(
+            (max(_jaccard(topic_tokens, past),
+                 len(topic_tokens & past) / min(len(topic_tokens), len(past))
+                 if topic_tokens and past else 0.0)
+             for past in history),
+            default=0.0,
+        )
+        topic.repeat_similarity = similarity
         topic.novelty = 1.0 - similarity
         topic.is_new = similarity < NEW_TOPIC_SIMILARITY
 

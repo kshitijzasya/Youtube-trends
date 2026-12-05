@@ -6,7 +6,7 @@ It runs in Docker on GitHub Actions and costs nothing.
 ```
 GitHub Actions (daily cron) ─► Docker container (python -m yt_trends)
   1. Collect   tracked channels' uploads + keyword search (last N hours) + YouTube autocomplete
-  2. Snapshot  saves today's view counts to Supabase (Postgres), or data/trends.db if no DATABASE_URL
+  2. Snapshot  saves view counts, channel baselines, handles, and recent topics to data/trend_state.json
   3. Score     each video vs its own channel's normal + real 24h growth from yesterday's snapshot
   4. Cluster   LLM groups the best videos into candidate topics (Gemini → Groq → keyword fallback)
   5. Rank      performance × channel coverage × novelty (vs last 7 days) × search demand
@@ -23,10 +23,9 @@ GitHub Actions (daily cron) ─► Docker container (python -m yt_trends)
 | Groq API | backup LLM | free tier, rate-limited | only if Gemini fails |
 | Slack incoming webhook | delivery | free plan (counts as 1 of 10 apps) | 1 message/day |
 | GitHub Actions | scheduler + runner | public repo unlimited, private 2,000 min/month | ~3 min/day |
-| Supabase | history + records (Postgres) | 500 MB database, 2 projects | a few MB (120-day retention) |
 
-You need only the YouTube key and the Slack webhook. Without any LLM key, topics come from keyword
-grouping and the message has no "why trending / angles / titles" details.
+You need only the YouTube key and Slack webhook. No SQLite/Postgres server or database URL is needed.
+Without an LLM key, topics come from keyword grouping and AI-written notes are omitted.
 
 ---
 
@@ -50,21 +49,6 @@ Free-tier prompts may be used by Google to improve its products. This project on
 
 **Groq key (optional backup)**: https://console.groq.com, then **API Keys → Create**.
 
-**Supabase database (recommended for keeping records)**
-1. Go to https://supabase.com, sign in with GitHub, then **New project**. Choose a region near you (e.g. Mumbai)
-   and set a strong database password. Save the password; it's shown only once.
-2. Wait about 2 minutes for the project to start. Then click **Connect** at the top of the dashboard.
-3. Under **Connection string**, choose **Session pooler** (not "Direct connection").
-   - Direct connections use IPv6 only, and GitHub Actions has no IPv6, so they fail with a network error.
-   - It looks like: `postgresql://postgres.<project-ref>:[YOUR-PASSWORD]@aws-0-<region>.pooler.supabase.com:5432/postgres`
-4. Replace `[YOUR-PASSWORD]` with your password. If the password contains special characters
-   (`@ : / ? # %` etc.), URL-encode them (e.g. `@` → `%40`), or pick a password of letters and digits only.
-   This full string is your `DATABASE_URL`. Treat it like a password.
-
-The tables are created automatically on the first run, in their own `yt_trends` schema, with
-Row Level Security switched on. Supabase's public API can't read them; only this job can.
-Without `DATABASE_URL` the project falls back to the local SQLite file, so Supabase is optional.
-
 ### Step 2: Configure your niche
 
 Edit `config.yaml`:
@@ -83,9 +67,21 @@ Every option is commented in the file. The ones that change results most:
 |---|---|
 | `search_keywords` | finds breakout videos from channels you don't track (100 units each) |
 | `lookback_hours` | 48 = very fresh, 168 = weekly view |
-| `min_duration_sec` | `0` to include Shorts |
+| `min_duration_sec` | minimum duration; combine with `video_format` to filter content type |
+| `video_format` | `all`, `shorts`, or `long_form`; Shorts are estimated from duration |
+| `shorts_max_duration_sec` | duration boundary for the Shorts heuristic (default `180`) |
+| `velocity_weight` | balance between channel-relative outlier performance and recent velocity (`0`–`1`) |
+| `age_decay_days` | older videos' velocity is smoothly reduced with an exponential age decay |
+| `settings.state_path` | JSON history file (default `data/trend_state.json`) |
+| `settings.dedup_days` | history window for repeat-topic/entity down-ranking and ONGOING labels (default `7`) |
+| `settings.retention_days` | how long snapshots, channel baselines, and reports are kept (default `14`, must be ≥ `dedup_days`) |
 | `weights` | e.g. raise `novelty` to stop repeats, raise `coverage` for broad trends |
 | `prompts/*.md` | the LLM instructions. Edit freely; `$placeholders` must stay |
+
+For defense coverage, use a niche name such as `2BitDefence` and specific search phrases such as
+platform names, weapons systems, tests/deals, and geopolitical events. The clustering prompt asks
+Gemini to keep distinct platforms and flashpoints separate; the keyword fallback prefers repeated
+specific phrases over generic military terms.
 
 To track more niches, add another block under `niches:`. Give it its own `slack_webhook_env` if it should post to a different channel.
 
@@ -93,30 +89,27 @@ To track more niches, add another block under `niches:`. Give it its own `slack_
 
 ```bash
 cd ~/Projects/yt-trends
-cp .env.example .env                 # then paste your keys into .env
+cp .env.example .env                 # replace blank values with your real keys
+python auto_shorts.py                # standalone topic/image flow; reads .env and config.yaml
 
 docker compose --profile test build              # build images (re-run after code changes)
-docker compose --profile test run --rm test       # tests on SQLite + a throwaway local Postgres
+docker compose --profile test run --rm test       # offline tests; no database service
 docker compose run --rm yt-trends --dry-run       # real data, prints the report, no Slack
 docker compose run --rm yt-trends                 # posts to Slack
 ```
 
-The first run says "first run: growth uses lifetime averages". From the second day on,
-real 24h growth is measured from the saved snapshots.
+For local `python auto_shorts.py` runs, `.env` is loaded automatically from the same directory as
+`config.yaml`. `.env.example` is only a blank template; fill `GEMINI_API_KEY` and
+`SLACK_WEBHOOK_URL` in the ignored `.env` file. Variables already exported in the shell take
+precedence over values in `.env`.
 
-The log line `history store: postgres:aws-0-...pooler.supabase.com:5432/postgres schema=yt_trends`
-confirms Supabase is in use. `history store: sqlite:data/trends.db` means DATABASE_URL isn't set.
-
-**Already have history in `data/trends.db`?** Copy it into Supabase once. It's safe to re-run; existing rows are kept:
-
-```bash
-docker compose run --rm yt-trends --import-sqlite data/trends.db
-```
+The JSON state file is created automatically at `settings.state_path`. Keep it between local runs to
+preserve view velocity, channel baselines, and topic cooldowns. Writes use an atomic file replacement.
 
 ### Step 4: Put it on GitHub
 
 1. Create an empty repo at https://github.com/new, e.g. `yt-trends`.
-   - **Public**: unlimited Actions minutes, but the trend history in `data/trends.db` is visible (it's only public YouTube data).
+   - **Public**: unlimited Actions minutes. The JSON history is visible in the repository and contains public YouTube statistics.
    - **Private**: 2,000 free minutes/month, and this job uses about 90.
 2. Push the code:
 
@@ -141,10 +134,9 @@ Repo **Settings → Secrets and variables → Actions → New repository secret*
 | `SLACK_WEBHOOK_URL` | Slack webhook |
 | `GEMINI_API_KEY` | Gemini key (optional) |
 | `GROQ_API_KEY` | Groq key (optional) |
-| `DATABASE_URL` | Supabase session pooler string (optional; without it, history is committed to the repo as `data/trends.db`) |
 
-Without `DATABASE_URL`, also set **Settings → Actions → General → Workflow permissions** to **Read and write**.
-The workflow needs write access to commit the SQLite history file. With Supabase, nothing is committed.
+The workflow needs **Read and write** repository contents permission so it can commit
+`data/trend_state.json` after each run and preserve history on the next ephemeral runner.
 
 ### Step 6: First run on GitHub
 
@@ -152,9 +144,8 @@ The workflow needs write access to commit the SQLite history file. With Supabase
 2. Tick **dry_run** for the first try. The report appears in the job log under "Run pipeline".
 3. Run it again without dry_run. The message lands in Slack.
 
-Every run builds the test image and runs the tests (SQLite plus a throwaway Postgres). It then builds the
-runtime image and runs the pipeline. Without Supabase, it also commits `data/trends.db` back to the repo
-(`[skip ci]`, so it doesn't trigger itself).
+Every run builds the test image and runs the offline tests, then builds the runtime image and runs the
+pipeline. The workflow commits the updated JSON state file back to the repository (`[skip ci]`).
 
 ### Step 7: The schedule
 
@@ -163,35 +154,11 @@ Convert at https://crontab.guru. GitHub can start scheduled runs a few minutes l
 
 ---
 
-## Your records in Supabase
+## JSON trend state
 
-Open **Table Editor**, then pick schema **yt_trends** in the schema dropdown:
-
-| Table | One row per | Useful columns |
-|---|---|---|
-| `reports` | topic per niche per day | `run_date`, `rank`, `topic`, `score`, `is_new`, `details` (why/angles/titles), `evidence` (videos) |
-| `snapshots` | video per run | `views`, `likes`, `comments`, `captured_at`: view history over time |
-| `videos` | video seen | `title`, `channel_title`, `published_at` |
-| `handles` | tracked handle | cached channel id |
-
-Example queries (**SQL Editor**):
-
-```sql
--- Today's report
-select rank, topic, is_new, round(score::numeric, 2) as score, details->>'why_trending' as why
-from yt_trends.reports where run_date = current_date order by niche, rank;
-
--- Topics that keep coming back (last 30 days)
-select topic, count(*) as days, min(run_date) as first_seen, max(run_date) as last_seen
-from yt_trends.reports where run_date > current_date - 30
-group by topic having count(*) > 1 order by days desc;
-
--- View history of one video
-select captured_at, views from yt_trends.snapshots where video_id = 'VIDEO_ID' order by captured_at;
-```
-
-Free-plan notes: projects pause after 7 days without activity (the daily run keeps it active).
-The free plan has no automatic backups. To keep a copy, export a table to CSV from the Table Editor.
+`data/trend_state.json` contains cached handle-to-channel IDs, dated view snapshots, recent per-channel
+view baselines, and ranked topic reports with their evidence/details. It is pruned automatically to
+`settings.retention_days`. Do not put credentials in this file; it only contains public video/report data.
 
 ## How a video is scored
 
@@ -200,14 +167,44 @@ outlier   = video views / channel's median views (uploads aged 7–90 days)   "3
 views_24h = views now − views at last snapshot (≥12h old), scaled to 24h
             (first sighting: lifetime average, age clamped to ≥24h)
 pace      = views_24h / (channel median / 7)
-score     = 0.5·ln(1+outlier) + 0.5·ln(1+pace)
+age_decay = exp(-age_hours / (age_decay_days × 24))
+velocity  = pace × age_decay
+score     = (1 - velocity_weight)·ln(1+outlier) + velocity_weight·ln(1+velocity)
 ```
 
 Topics are then ranked by the `weights` in `config.yaml`:
 - **performance**: mean score of the topic's best 3 videos
+- **velocity**: displayed signal; average decay-adjusted pace of its best videos
 - **coverage**: number of distinct channels covering the topic
-- **novelty**: 1 − overlap with topics posted in the last `novelty_days`. Topics that overlap get marked 🔁 ONGOING.
+- **novelty**: 1 − similarity to saved topic keywords in the last `dedup_days`. Repeats are down-ranked and marked 🔁 ONGOING.
 - **search demand**: share of autocomplete suggestions that mention the topic
+
+The report shows the score signals, each evidence video's Shorts/long-form estimate, channel/views/velocity,
+and—when an LLM is available—a short hook suggestion for manual use. The daily pipeline does not invoke
+or depend on `auto_shorts.py`.
+
+## Standalone auto_shorts starter
+
+`auto_shorts.py` is an optional, separate command that asks Gemini for one `2BitDefence` topic and an
+illustrative image prompt, then generates a small set of images concurrently. Set `GEMINI_API_KEY`
+and `SLACK_WEBHOOK_URL` and run:
+
+```bash
+python auto_shorts.py --config config.yaml
+```
+
+The starter notifies Slack with the selected topic before beginning image generation, writes an asset
+manifest, and sends a completion message including paths and any partial failures. Its cron metadata,
+image count, parallel worker limit, output directory, enabled switch, and model settings are in the
+`auto_shorts` section of `config.yaml`. Missing keys use safe defaults; `enabled: false` makes the
+command exit before contacting Gemini or Slack, and `--force` overrides it. An OS crontab can invoke
+`python auto_shorts.py --config config.yaml` at the configured `cron`/`timezone`. GitHub Actions
+schedule triggers are UTC, so convert the configured local time and keep
+`.github/workflows/auto-shorts.yml` in sync. Run it manually with `workflow_dispatch` or schedule it
+independently of the daily trends workflow. Gemini
+image generation may be unavailable on some API tiers or due to quota/safety limits; the topic and
+prompt are retained and the failed image is reported without stopping other images or continuation.
+The workflow is never called by the daily trends pipeline.
 
 ## Project layout
 
@@ -218,13 +215,13 @@ prompts/details.md       LLM prompt: why trending, questions, angles, titles
 src/yt_trends/
   __main__.py            CLI: --dry-run, --niche NAME, --config, --log-level
   pipeline.py            one niche end to end
+  state.py               atomic JSON snapshots, channel baselines, handles, and reports
+  auto_shorts.py         standalone Gemini topic/image starter (not part of daily pipeline)
   youtube.py             YouTube Data API client (quota accounting, no key in errors)
   discovery.py           YouTube autocomplete (unofficial endpoint, fail-soft)
   scoring.py             video + topic scoring (pure functions)
   topics.py              LLM clustering, keyword fallback, enrichment
   llm.py                 Gemini / Groq clients + fallback chain
-  store.py               storage interface + SQLite backend
-  postgres_store.py      Supabase/Postgres backend (own schema, RLS on)
   slack.py               Block Kit message + text rendering
 tests/                   offline tests (fake YouTube/LLM/HTTP)
 Dockerfile               targets: test, runtime (default)
@@ -239,14 +236,11 @@ Dockerfile               targets: test, runtime (default)
 | `HTTP 400: API key not valid` | Wrong key, or key restricted to a different API |
 | `HTTP 403 ... quotaExceeded` | Daily quota used up. Fewer `search_keywords`, or wait for the reset (midnight Pacific time) |
 | `no channel found for '@x'` | Copy the handle exactly from the channel page, or use the `UC...` id |
-| `no long-form videos published in the last Nh` | Raise `lookback_hours`, add keywords, or set `min_duration_sec: 0` |
+| `no videos matched the configured filters` | Raise `lookback_hours`, add keywords, or review `min_duration_sec` / `video_format` |
 | Message has topics but no angles/titles | No LLM key, or both LLMs failed. See the warnings in the log. Check model names in `config.yaml` against AI Studio / Groq docs |
-| `Save history` step fails with 403 | Workflow permissions must be **Read and write** (Step 5) |
+| History does not persist between GitHub runs | Check that `data/trend_state.json` is committed and workflow contents permission is **Read and write** |
 | Scheduled runs stopped | GitHub pauses schedules in repos with no activity for 60 days. Re-enable from the Actions tab |
 | Slack shows ⚠️ "yt-trends failed" | The error text is in the message. The job also shows red in Actions |
-| `history store unavailable: cannot connect ... Network is unreachable` | You used the Direct connection string. Use **Session pooler** (Step 1) |
-| `... password authentication failed` | Wrong password, or special characters not URL-encoded in `DATABASE_URL` |
-| `... connection timeout expired` | Supabase project paused or still starting. Open the dashboard and click **Restore project** |
-| Tables not visible in Supabase | Pick schema `yt_trends` in the Table Editor dropdown (it isn't `public`) |
+| `trend state unavailable` | Check `settings.state_path` is writable and the JSON file is valid; malformed state is reported, not silently reset |
 
 Exit codes: `0` ok, `1` at least one niche failed (a Slack alert is sent), `2` bad config.

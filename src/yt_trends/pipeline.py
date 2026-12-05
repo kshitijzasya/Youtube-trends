@@ -11,8 +11,9 @@ from .config import AppConfig, NicheConfig
 from .llm import JsonLlm, LlmError
 from .models import Channel, Topic, Video
 from .scoring import channel_baselines, rank_topics, score_videos, words
-from .store import HistoryStore
-from .topics import cluster_by_keywords, cluster_with_llm, enrich_with_llm, load_prompt
+from .state import TrendState
+from .topics import (build_metadata_with_llm, cluster_by_keywords, cluster_with_llm, enrich_with_llm,
+                     load_prompt)
 from .youtube import QuotaExceeded, normalize_channel_ref
 
 log = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class Deps:
     """External collaborators for a run."""
 
     youtube: YouTubeApi
-    store: HistoryStore
+    store: TrendState
     llm: JsonLlm | None
     suggest: Callable[[list[str], str | None], list[str]]
     prompts_dir: Path
@@ -60,7 +61,7 @@ class NicheResult:
     stats: dict = field(default_factory=dict)
 
 
-def resolve_channel_ids(refs: Iterable[str], youtube: YouTubeApi, store: HistoryStore) -> list[str]:
+def resolve_channel_ids(refs: Iterable[str], youtube: YouTubeApi, store: TrendState) -> list[str]:
     """Config entries -> channel ids, caching handle lookups in the store."""
     ids = []
     for ref in refs:
@@ -134,11 +135,29 @@ def run_niche(niche: NicheConfig, config: AppConfig, deps: Deps) -> NicheResult:
     store.save_snapshots(candidates.values(), now)
 
     # 3. Score videos against their own channel's normal.
-    scored = score_videos(candidates.values(), channel_baselines(uploads, now), previous, now,
-                          niche.min_duration_sec)
+    measured_baselines = channel_baselines(uploads, now)
+    historical_baselines = store.recent_channel_baselines(
+        uploads, since=now - timedelta(days=config.retention_days), before=now
+    )
+    baselines = {
+        channel_id: ((current + historical_baselines[channel_id]) / 2
+                     if channel_id in historical_baselines else current)
+        for channel_id, current in measured_baselines.items()
+    }
+    for channel_id, baseline in historical_baselines.items():
+        baselines.setdefault(channel_id, baseline)
+    store.save_channel_baselines(measured_baselines, now)
+    scored = score_videos(
+        candidates.values(), baselines, previous, now,
+        niche.min_duration_sec, niche.video_format, niche.shorts_max_duration_sec,
+        niche.velocity_weight, niche.age_decay_days,
+    )
     if not scored:
-        raise PipelineError(f"no long-form videos published in the last {niche.lookback_hours}h; "
-                            "check channels/search_keywords or raise lookback_hours")
+        kind = "long-form " if niche.video_format == "long_form" else (
+            "Shorts " if niche.video_format == "shorts" else "")
+        raise PipelineError(f"no {kind}videos matched the configured filters in the last "
+                            f"{niche.lookback_hours}h; check channels/search_keywords, duration filters, "
+                            "or raise lookback_hours")
     pool = scored[:niche.candidate_videos]
 
     # 4. Cluster into candidate topics (twice as many as needed, so ranking has a choice).
@@ -152,15 +171,16 @@ def run_niche(niche: NicheConfig, config: AppConfig, deps: Deps) -> NicheResult:
         except LlmError as exc:
             log.warning("LLM clustering failed, using keywords: %s", exc)
     if not topics:
-        topics = cluster_by_keywords(pool, niche.topics * 2)
+        topics = cluster_by_keywords(pool, niche.topics * 2,
+                                     " ".join((niche.name, *niche.search_keywords)))
     if not topics:
         topics, clustered_by = _single_video_topics(pool, niche.topics), "top-videos"
 
     # 5. Rank with history (novelty), coverage and search demand.
-    recent = store.recent_topics(niche.name, now - timedelta(days=config.novelty_days), run_date)
+    recent = store.recent_topics(niche.name, now - timedelta(days=config.dedup_days), run_date)
     ranked = rank_topics(topics, niche.weights, recent, suggestions)[:niche.topics]
 
-    # 6. Enrich: comments on evidence videos, then LLM details.
+    # 6. Enrich: comments on evidence videos, then LLM details, then the LLM metadata package.
     try:
         for topic in ranked:
             for sv in topic.videos[:COMMENTED_VIDEOS_PER_TOPIC]:
@@ -172,6 +192,11 @@ def run_niche(niche: NicheConfig, config: AppConfig, deps: Deps) -> NicheResult:
             enrich_with_llm(deps.llm, ranked, niche.name, suggestions, load_prompt(deps.prompts_dir, "details"))
         except LlmError as exc:
             log.warning("LLM enrichment failed, posting without details: %s", exc)
+        try:
+            build_metadata_with_llm(deps.llm, ranked, niche.name, suggestions,
+                                    load_prompt(deps.prompts_dir, "metadata"))
+        except LlmError as exc:
+            log.warning("LLM metadata failed, posting without metadata packages: %s", exc)
 
     store.save_report(run_date, niche.name, ranked)
     store.commit()

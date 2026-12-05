@@ -15,7 +15,7 @@ from .config import ConfigError, Secrets, load_config
 from .discovery import collect_suggestions
 from .llm import build_llm
 from .pipeline import Deps, run_niche
-from .store import SqliteStore, open_store
+from .state import JsonStateStore
 from .youtube import YouTubeClient
 
 log = logging.getLogger("yt_trends")
@@ -29,8 +29,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--niche", help="run only this niche (by name)")
     parser.add_argument("--dry-run", action="store_true", help="print the report instead of posting to Slack")
     parser.add_argument("--log-level", default=os.environ.get("LOG_LEVEL", "INFO"))
-    parser.add_argument("--import-sqlite", metavar="PATH",
-                        help="copy an existing SQLite history file into DATABASE_URL, then exit")
     parser.add_argument("--version", action="version", version=__version__)
     return parser.parse_args(argv)
 
@@ -46,33 +44,6 @@ def _alert(webhook: str | None, niche: str, error: Exception, session: requests.
         log.error("could not send Slack alert: %s", exc)
 
 
-def import_sqlite(path: Path, schema: str) -> int:
-    """One-off: copy a local SQLite history file into the Postgres DATABASE_URL."""
-    from .postgres_store import PostgresStore, StoreConnectionError
-
-    url = os.environ.get("DATABASE_URL", "").strip()
-    if not url:
-        log.error("DATABASE_URL must be set to import into Postgres")
-        return 2
-    if not path.exists():
-        log.error("SQLite file not found: %s", path)
-        return 2
-    source = SqliteStore(path)
-    try:
-        target = PostgresStore(url, schema=schema)
-    except StoreConnectionError as exc:
-        source.close()
-        log.error("%s", exc)
-        return 1
-    try:
-        counts = target.load(source.dump())
-    finally:
-        target.close()
-        source.close()
-    log.info("imported rows %s from %s into %s", counts, path, target.describe())
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     """Run every configured niche. Exit code 0 = all ok, 1 = a niche failed, 2 = bad config."""
     args = parse_args(argv)
@@ -80,8 +51,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(args.config)
-        if args.import_sqlite:
-            return import_sqlite(Path(args.import_sqlite), config.db_schema)
         secrets = Secrets.from_env()
     except ConfigError as exc:
         log.error("configuration error: %s", exc)
@@ -100,15 +69,15 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("no GEMINI_API_KEY/GROQ_API_KEY set: using keyword clustering, no topic details")
 
     try:
-        store = open_store(config.db_path, config.db_schema, secrets.database_url)
+        store = JsonStateStore(config.state_path)
     except Exception as exc:  # noqa: BLE001 - report DB outages to Slack, then fail the job
-        log.error("history store unavailable: %s", exc)
+        log.error("trend state unavailable: %s", exc)
         if not args.dry_run:
             webhooks = {os.environ.get(n.slack_webhook_env, "").strip() for n in niches} - {""}
             for webhook in webhooks:
-                _alert(webhook, "all niches (database)", exc, session)
+                _alert(webhook, "all niches (state file)", exc, session)
         return 1
-    log.info("history store: %s", store.describe())
+    log.info("trend state: %s", store.describe())
     failures = 0
     try:
         for niche in niches:
@@ -134,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:  # noqa: BLE001 - one niche failing must not stop the others
                 failures += 1
                 log.exception("%s failed", niche.name)
-                store.rollback()  # a failed Postgres transaction must be reset before the next niche
+                store.rollback()
                 if not args.dry_run:
                     _alert(webhook, niche.name, exc, session)
         store.prune(config.retention_days, datetime.now(timezone.utc))

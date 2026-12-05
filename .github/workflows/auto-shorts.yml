@@ -1,0 +1,54 @@
+name: auto-shorts-starter
+
+on:
+  # Scheduled runs are paused until Gemini generation is verified.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-shorts-starter
+  cancel-in-progress: false
+
+jobs:
+  generate-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Read configured output directory
+        id: settings
+        env:
+          PYTHONPATH: src
+        run: |
+          python - <<'PY'
+          import os
+          from yt_trends.auto_shorts import load_config
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"output_dir={load_config('config.yaml').output_dir}", file=output)
+          PY
+
+      - name: Generate topic and assets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: python auto_shorts.py --config config.yaml
+
+      - name: Upload generated assets and manifest
+        if: always() && hashFiles(format('{0}/**', steps.settings.outputs.output_dir)) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-shorts-${{ github.run_number }}
+          path: ${{ steps.settings.outputs.output_dir }}
+          retention-days: 14

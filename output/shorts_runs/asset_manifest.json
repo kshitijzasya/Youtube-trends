@@ -1,0 +1,18 @@
+{
+  "run_id": "7fa27f80fca148d98aecccf4bc366386",
+  "timestamp": "2026-12-05T07:20:46+00:00",
+  "topic": "The strategic implications of the US Navy'sintegration of the MQ-25 Stingray carrier-based tanker",
+  "image_prompt": "A modern US Navy aircraft carrier flight deck at dusk, featuring a sleek autonomous MQ-25 Stingray tanker drone preparing for launch, cinematic editorial lighting, high detail, non-graphic.",
+  "images": [],
+  "warnings": [
+    "Image 3 failed: Gemini image quota/rate limit reached. The topic and prompt are still available; retry later, check model access, or use another image provider.",
+    "Image 2 failed: Gemini image quota/rate limit reached. The topic and prompt are still available; retry later, check model access, or use another image provider.",
+    "Image 1 failed: Gemini image quota/rate limit reached. The topic and prompt are still available; retry later, check model access, or use another image provider."
+  ],
+  "next_steps": [
+    "script",
+    "voiceover",
+    "captions",
+    "video_assembly"
+  ]
+}

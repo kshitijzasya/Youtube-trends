@@ -9,9 +9,11 @@ For EACH topic write:
 - audience_questions: up to 3 real questions or pain points taken from the comments
 - video_angles: 3 fresh angles the creator could take that the evidence videos have NOT covered
 - title_ideas: 3 click-worthy but honest titles
+- short_hook: one concise opening line or angle for a manually produced YouTube Short; ground it in
+  the evidence, avoid sensational claims, and do not invent facts
 
 Return ONLY a JSON object in this exact shape, one entry per topic, same order, same "index":
-{"topics": [{"index": 0, "why_trending": "...", "audience_questions": ["..."], "video_angles": ["..."], "title_ideas": ["..."]}]}
+{"topics": [{"index": 0, "why_trending": "...", "audience_questions": ["..."], "video_angles": ["..."], "title_ideas": ["..."], "short_hook": "..."}]}
 
 Search suggestions (JSON):
 $suggestions

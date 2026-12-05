@@ -54,6 +54,38 @@ def test_score_videos_skips_shorts_and_sorts(now):
     assert [s.video.id for s in result] == ["best", "ok"]
 
 
+def test_fresh_video_with_same_recent_growth_gets_higher_velocity_score(now):
+    from yt_trends.models import Snapshot
+
+    fresh = make_video("fresh", views=10000, age_hours=24)
+    older = make_video("older", views=10000, age_hours=24 * 5)
+    previous = {
+        "fresh": Snapshot(views=8000, captured_at=now - timedelta(hours=24)),
+        "older": Snapshot(views=8000, captured_at=now - timedelta(hours=24)),
+    }
+
+    fresh_score = score_video(fresh, 10000, previous["fresh"], now)
+    older_score = score_video(older, 10000, previous["older"], now)
+
+    assert fresh_score.outlier == older_score.outlier
+    assert fresh_score.views_per_day == older_score.views_per_day == 2000
+    assert fresh_score.age_decay > older_score.age_decay
+    assert fresh_score.velocity > older_score.velocity
+    assert fresh_score.score > older_score.score
+
+
+def test_video_format_filter_uses_configured_duration_boundary(now):
+    videos = [make_video("short", duration=90), make_video("long", duration=240)]
+
+    shorts = score_videos(videos, {}, {}, now, min_duration_sec=0, video_format="shorts")
+    long_form = score_videos(videos, {}, {}, now, min_duration_sec=0, video_format="long_form")
+
+    assert [sv.video.id for sv in shorts] == ["short"]
+    assert shorts[0].content_type == "shorts"
+    assert [sv.video.id for sv in long_form] == ["long"]
+    assert long_form[0].content_type == "long_form"
+
+
 def _topic(title, channel_ids, score):
     from yt_trends.models import ScoredVideo
     videos = [ScoredVideo(make_video(f"{title}{i}", channel=c), 1, 1, False, 1, score)
@@ -71,6 +103,22 @@ def test_rank_topics_rewards_coverage_novelty_and_demand():
     assert [t.title for t in ranked] == ["budget apps", "side hustle ideas"]
     assert covered.is_new and not stale.is_new
     assert stale.novelty == pytest.approx(0.0)
+
+
+def test_rank_topics_detects_repeat_entity_and_downranks_it():
+    repeated = _topic("F-35 production deal", ["UCa"], 1.0)
+    fresh = _topic("Naval radar export agreement", ["UCb"], 1.0)
+
+    ranked = rank_topics(
+        [repeated, fresh],
+        Weights(performance=0, coverage=0, novelty=1, search_demand=0),
+        recent_topics=[["F-35", "production program"]],
+        suggestions=[],
+    )
+
+    assert ranked[0] is fresh
+    assert not repeated.is_new
+    assert repeated.repeat_similarity >= 0.5
 
 
 def test_search_demand_counts_matching_suggestions():

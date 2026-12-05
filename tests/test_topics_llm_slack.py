@@ -8,7 +8,8 @@ from yt_trends.config import LlmConfig, Secrets
 from yt_trends.llm import FallbackLlm, GeminiClient, LlmError, build_llm, parse_json_object
 from yt_trends.models import ScoredVideo, Topic
 from yt_trends.slack import build_message, esc, render_text
-from yt_trends.topics import cluster_by_keywords, cluster_with_llm, enrich_with_llm, load_prompt
+from yt_trends.topics import (TAGS_CHAR_LIMIT, build_metadata_with_llm, cluster_by_keywords, cluster_with_llm,
+                              enrich_with_llm, load_prompt, mark_tags)
 
 from conftest import FakeLlm, FakeResponse, FakeSession, make_video
 
@@ -34,6 +35,7 @@ def test_cluster_with_llm_drops_unknown_and_duplicate_ids():
 
     assert [(t.title, [v.video.id for v in t.videos]) for t in topics] == [("One", ["a", "b"]), ("Three", ["c"])]
     assert '"id": "a"' in llm.prompts[0] and "niche" in llm.prompts[0]
+    assert "named platform/system" in llm.prompts[0]
 
 
 def test_cluster_with_llm_raises_when_nothing_usable():
@@ -56,6 +58,19 @@ def test_keyword_fallback_groups_shared_terms():
     assert "budget" not in titles  # contained in "budget app"
 
 
+def test_defense_keyword_fallback_prefers_specific_platform_phrases():
+    videos = [
+        sv("a", "India S-400 missile intercept test", score=3),
+        sv("b", "S-400 missile test explained", score=2),
+        sv("c", "India military news update", score=1),
+    ]
+
+    topics = cluster_by_keywords(videos, 5, "2BitDefence military technology")
+
+    assert any("s-400" in topic.title for topic in topics)
+    assert all(topic.title not in {"military", "news", "update"} for topic in topics)
+
+
 def test_enrich_maps_details_by_index():
     topics = [Topic("A", [], [sv("a")]), Topic("B", [], [sv("b")])]
     llm = FakeLlm({"topics": [
@@ -68,6 +83,47 @@ def test_enrich_maps_details_by_index():
     assert topics[0].details == {}
     assert topics[1].details["why_trending"] == "because"
     assert topics[1].details["video_angles"] == ["x", "y", "z"]
+    assert topics[1].details["short_hook"] == ""
+
+
+def test_enrichment_maps_short_hook():
+    topics = [Topic("A", [], [sv("a")])]
+    enrich_with_llm(
+        FakeLlm({"topics": [{"index": 0, "short_hook": "One radar changed the equation."}]}),
+        topics, "2BitDefence", [], load_prompt(PROMPTS, "details"),
+    )
+    assert topics[0].details["short_hook"] == "One radar changed the equation."
+    assert "short_hook" in topics[0].details
+
+
+def test_metadata_package_is_cleaned_and_mapped_by_index():
+    topics = [Topic("A", ["ka"], [sv("a", tags=("ev tag",))]), Topic("B", [], [sv("b")])]
+    topics[0].details = {"title_ideas": ["Title A"]}
+    llm = FakeLlm({"topics": [
+        {"index": 0, "description": "  Desc  ", "tags": ["budget app", "#Budget App", "zzz"],
+         "hashtags": ["budget tips", "#BudgetTips", "#money"], "thumbnail_text": ["one", " ", "two", "3", "4"]},
+        {"index": 7, "description": "ignored"},
+    ]})
+
+    build_metadata_with_llm(llm, topics, "n", ["best budget app 2026"], load_prompt(PROMPTS, "metadata"))
+
+    meta = topics[0].details["metadata"]
+    assert topics[0].details["title_ideas"] == ["Title A"]   # details kept
+    assert meta["description"] == "Desc"
+    assert meta["tags"] == [{"tag": "budget app", "in_search": True}, {"tag": "zzz", "in_search": False}]
+    assert meta["hashtags"] == ["#budgettips", "#money"]  # "#BudgetTips" is a duplicate
+    assert meta["thumbnail_text"] == ["one", "two", "3"]
+    assert "metadata" not in topics[1].details
+    assert "Title A" in llm.prompts[0] and "ev tag" in llm.prompts[0]
+
+
+def test_mark_tags_puts_search_backed_first_and_fits_youtube_limit():
+    tags = mark_tags(["zeta", "crash explained", "x" * 200, "y" * 200, "z" * 200],
+                     ["crypto crash explained today"])
+
+    assert tags[0] == {"tag": "crash explained", "in_search": True}
+    assert sum(len(t["tag"]) + 1 + (2 if " " in t["tag"] else 0) for t in tags) <= TAGS_CHAR_LIMIT
+    assert [t["tag"] for t in tags] == ["crash explained", "zeta", "x" * 200, "y" * 200]
 
 
 # --- llm --------------------------------------------------------------------
@@ -183,6 +239,62 @@ def test_message_respects_block_kit_limits():
         texts = [block["text"]["text"]] if "text" in block else [e["text"] for e in block.get("elements", [])]
         assert all(len(t) <= 3000 for t in texts)
     json.dumps(payload)  # serialisable
+
+
+def test_message_with_metadata_respects_block_kit_limits():
+    long = "x" * 5000
+    topics = []
+    for i in range(15):
+        t = Topic(title=f"T{i}", keywords=["k"], videos=[sv(f"v{i}")], coverage=1, score=0.5)
+        t.details = {"title_ideas": ["a"], "metadata": {
+            "description": long, "tags": [{"tag": long, "in_search": True}],
+            "hashtags": ["#a"], "thumbnail_text": [long] * 3}}
+        topics.append(t)
+
+    payload = build_message("niche", "2026-10-10", topics, {})
+
+    assert len(payload["blocks"]) <= 50
+    assert not any(b["type"] == "divider" for b in payload["blocks"])  # dropped to fit
+    for block in payload["blocks"]:
+        texts = [block["text"]["text"]] if "text" in block else [e["text"] for e in block.get("elements", [])]
+        assert all(len(t) <= 3000 for t in texts)
+
+
+def test_message_shows_metadata_with_search_marker():
+    t = Topic("Fresh", ["k"], [sv("a")])
+    t.details = {"metadata": {"description": "Desc", "hashtags": ["#a", "#b"], "thumbnail_text": ["Big"],
+                              "tags": [{"tag": "hot", "in_search": True}, {"tag": "cold", "in_search": False}]}}
+
+    payload = build_message("n", "2026-10-10", [t], {})
+    text = render_text("n", "2026-10-10", [t], {})
+
+    meta_block = payload["blocks"][2]["text"]["text"]
+    assert "Metadata package" in meta_block and "🔎 hot, cold" in meta_block and "#a #b" in meta_block
+    assert any(b["type"] == "divider" for b in payload["blocks"])
+    assert "tags: 🔎 hot, cold" in text and "thumbnail_text: Big" in text
+
+
+def test_message_shows_velocity_evidence_repeat_signal_and_hook():
+    video = make_video("platform", title="S-400 test", views=12345)
+    scored = ScoredVideo(video, 2.5, 720, True, 1.5, 1.8,
+                         views_per_day=720, age_decay=0.8, velocity=1.2)
+    topic = Topic("S-400 test", ["S-400"], [scored], performance=1.8, coverage=1,
+                  novelty=0.2, search_demand=0.75, velocity=1.2, repeat_similarity=0.8)
+    topic.details = {"short_hook": "What did the test prove?"}
+
+    payload = build_message("2BitDefence", "2026-10-10", [topic], {})
+    text = render_text("2BitDefence", "2026-10-10", [topic], {})
+    blocks_text = "\n".join(
+        b.get("text", {}).get("text", "") +
+        "\n" + "\n".join(e.get("text", "") for e in b.get("elements", []))
+        for b in payload["blocks"]
+    )
+
+    assert "Short hook / angle" in blocks_text
+    assert "velocity 1.20× channel pace" in blocks_text
+    assert "12,345 views" in blocks_text and "Channel UCa" in blocks_text
+    assert "Repeat match:* 80%" in blocks_text
+    assert "short_hook: What did the test prove?" in text
 
 
 def test_render_text_marks_new_and_ongoing():

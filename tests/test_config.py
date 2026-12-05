@@ -42,19 +42,39 @@ def test_defaults_applied(tmp_path):
     niche = config.niches[0]
     assert niche.channels == ()
     assert niche.weights.performance == 0.4
-    assert str(config.db_path) == "data/trends.db"
+    assert niche.video_format == "all"
+    assert niche.velocity_weight == 0.55
+    assert str(config.state_path) == "data/trend_state.json"
+    assert config.dedup_days == 7
+    assert config.retention_days == 14
 
 
-def test_bad_schema_name_rejected(tmp_path):
-    path = write(tmp_path, "settings:\n  db_schema: Bad-Name\nniches:\n  - name: x\n    channels: ['@a']\n")
-    with pytest.raises(ConfigError, match="db_schema"):
+def test_json_state_path_is_configurable_and_old_db_settings_are_ignored(tmp_path):
+    config = load_config(write(
+        tmp_path, "settings:\n  state_path: custom/state.json\n  db_path: data/old.db\n  db_schema: legacy\n"
+                   "  novelty_days: 4\n"
+                   "niches:\n  - name: x\n    search_keywords: [budget]\n"))
+    assert config.state_path == Path("custom/state.json")
+    assert config.dedup_days == 4
+
+
+@pytest.mark.parametrize("value", ["podcasts", "long-form"])
+def test_invalid_video_format_rejected(tmp_path, value):
+    path = write(tmp_path, f"niches:\n  - name: x\n    search_keywords: [budget]\n    video_format: {value}\n")
+    with pytest.raises(ConfigError, match="video_format"):
+        load_config(path)
+
+
+def test_retention_must_cover_dedup_window(tmp_path):
+    path = write(tmp_path, "settings:\n  dedup_days: 8\n  retention_days: 7\n"
+                           "niches:\n  - name: x\n    channels: ['@a']\n")
+    with pytest.raises(ConfigError, match="retention_days"):
         load_config(path)
 
 
 def test_secrets_from_env():
     secrets = Secrets.from_env({"YT_API_KEY": " k ", "GEMINI_API_KEY": "", "GROQ_API_KEY": "g"})
     assert (secrets.youtube_api_key, secrets.gemini_api_key, secrets.groq_api_key) == ("k", None, "g")
-    assert secrets.database_url is None
-    assert Secrets.from_env({"YT_API_KEY": "k", "DATABASE_URL": " postgresql://x "}).database_url == "postgresql://x"
+    assert Secrets.from_env({"YT_API_KEY": "k", "DATABASE_URL": "postgresql://unused"}).youtube_api_key == "k"
     with pytest.raises(ConfigError):
         Secrets.from_env({})

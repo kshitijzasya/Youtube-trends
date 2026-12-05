@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from yt_trends.models import Channel, Video
+from yt_trends.state import JsonStateStore
 from yt_trends.store import SqliteStore
 
 NOW = datetime(2026, 10, 10, 3, 30, tzinfo=timezone.utc)
@@ -140,9 +141,14 @@ def now():
     return NOW
 
 
+@pytest.fixture
+def state(tmp_path):
+    return JsonStateStore(tmp_path / "trend_state.json")
+
+
 @pytest.fixture(params=["sqlite", "postgres"])
 def store(request):
-    """Each storage test runs on SQLite and, when TEST_DATABASE_URL is set, on a throwaway Postgres schema."""
+    """Legacy storage tests use SQLite; Postgres integration runs only with TEST_DATABASE_URL."""
     if request.param == "sqlite":
         backend = SqliteStore(":memory:")
         yield backend
@@ -151,7 +157,7 @@ def store(request):
 
     url = os.environ.get("TEST_DATABASE_URL")
     if not url:
-        pytest.skip("TEST_DATABASE_URL not set (run tests via docker compose to include Postgres)")
+        pytest.skip("TEST_DATABASE_URL not set")
     import psycopg
     from yt_trends.postgres_store import PostgresStore
 

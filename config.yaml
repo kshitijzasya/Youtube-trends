@@ -2,11 +2,10 @@
 # Behaviour lives here; secrets (API keys, webhooks) live in environment variables.
 
 settings:
-  db_path: data/trends.db      # SQLite history, used only when DATABASE_URL is not set
-  db_schema: yt_trends         # Postgres/Supabase schema for the tables (when DATABASE_URL is set)
+  state_path: data/trend_state.json # Small local JSON file; GitHub Actions commits it to retain history
   quota_budget: 8000           # YouTube units per run (free daily quota is 10,000)
-  novelty_days: 7              # topics reported within this window count as "ongoing"
-  retention_days: 30          # older snapshots/reports are pruned
+  dedup_days: 7                # entity/topic history window used to reduce repeated daily reports
+  retention_days: 14           # older snapshots/reports/baselines are pruned
 
 llm:
   providers: [gemini]    # tried in order; keyword clustering is the final fallback
@@ -14,8 +13,21 @@ llm:
   gemini_fallback_models: [gemini-2.5-flash, gemini-flash-latest]   # tried in order if the main model is overloaded (HTTP 503)
   temperature: 0.4
 
+auto_shorts:
+  enabled: true                         # set false to make scheduled/manual runs no-op; --force overrides
+  cron: "0 4 * * *"                     # local wall clock; scheduler must use the timezone below
+  timezone: Asia/Kolkata
+  notify_topic_first: true              # send selected topic to Slack before starting images
+  max_workers: 4                        # concurrent image-generation requests
+  output_dir: output/shorts_runs
+  niche: 2BitDefence
+  topic_model: gemini-3.5-flash-lite   # recommended by Gemini for new API users
+  image_model: gemini-3.5-flash-lite     # image generation may require model/tier access
+  slack_webhook_env: SLACK_WEBHOOK_URL
+  image_count: 3
+
 niches:
-  - name: my-niche                         # shown in the Slack header
+  - name: 2BitDefence                      # shown in the Slack header; also guides defense topic grouping
     channels:                              # up to ~10 tracked channels: @handle, handle, URL or UC... id
       - "@DEFTALKSbyAadi"
       - "@SrijanKalam"
@@ -26,14 +38,20 @@ niches:
       - "@ZeihanonGeopolitics"
       - "@DDIndia"
     search_keywords:                       # each keyword costs 100 quota units per run
-      - "Missile"
-      - "war"
-      - "weapons"
-      - "technology"
+      - "military technology"
+      - "missile system"
+      - "fighter aircraft"
+      - "defense deal"
+      - "military test"
+      - "geopolitical flashpoint"
     lookback_hours: 48                     # only videos published within this window are candidates
     topics: 5                              # topics posted to Slack
     candidate_videos: 15                   # best-scoring videos sent to the LLM for clustering
     min_duration_sec: 10                   # 0 = include Shorts
+    video_format: all                      # all, shorts (<= shorts_max_duration_sec), or long_form
+    shorts_max_duration_sec: 180           # duration-based Shorts heuristic; YouTube API has no Shorts flag
+    velocity_weight: 0.55                  # relative weight of recent views velocity vs channel outlier
+    age_decay_days: 7                      # e-folding age in days for the exponential velocity decay
     search_results_per_keyword: 15
     max_discovered_channels: 30            # non-tracked channels found via search (2 units each)
     comments_per_video: 10
@@ -41,7 +59,7 @@ niches:
     language: en                           # optional search/autocomplete language, or null
     slack_webhook_env: SLACK_WEBHOOK_URL   # env var holding this niche's webhook
     weights:                               # topic ranking weights (relative, any scale)
-      performance: 0.4                     # how hard the topic's videos beat their channel's normal
+      performance: 0.4                     # blend of channel-relative outlier views and age-adjusted velocity
       coverage: 0.25                       # how many different channels cover it
-      novelty: 0.2                         # not reported in the last novelty_days
+      novelty: 0.2                         # not repeated in the last dedup_days
       search_demand: 0.15                  # matches what people type into YouTube search

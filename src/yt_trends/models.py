@@ -56,6 +56,10 @@ class ScoredVideo:
     pace: float         # views_24h vs the channel's typical daily views
     score: float
     top_comments: list[str] = field(default_factory=list)
+    views_per_day: float = 0.0
+    age_decay: float = 1.0
+    velocity: float = 0.0
+    content_type: str = "unknown"
 
 
 @dataclass
@@ -69,6 +73,8 @@ class Topic:
     coverage: int = 0
     novelty: float = 1.0
     search_demand: float = 0.0
+    velocity: float = 0.0
+    repeat_similarity: float = 0.0
     score: float = 0.0
     is_new: bool = True
     details: dict = field(default_factory=dict)
