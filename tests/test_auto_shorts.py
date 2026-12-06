@@ -7,6 +7,7 @@ import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 from PIL import Image
@@ -138,6 +139,17 @@ def sample_story_response():
             "title": "The Moonlit Map", "scenes": scenes,
         })}}]}
     )
+
+
+def save_patterned_image(path, size=(108, 192)):
+    image = Image.new("RGB", size, color=(40, 90, 130))
+    image.paste((210, 40, 30), (0, 0, size[0] // 2, size[1] // 2))
+    image.paste(
+        (30, 200, 70),
+        (size[0] // 2, size[1] // 2, size[0], size[1]),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
 
 
 def profile_config(tmp_path, *, notify=True):
@@ -667,7 +679,7 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
             assert "A small brass automaton" in prompt
             image_barrier.wait(timeout=2)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (108, 192), color=(40, 90, 130)).save(output_path)
+            save_patterned_image(output_path)
             return output_path
 
     class Voiceover:
@@ -706,6 +718,16 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
     assert result.manifest_path.is_file()
     assert result.manifest_path.parent.parent == tmp_path / "new_channel" / "runs"
     assert "*Topic:* F-35 production deal" in notifier.messages[0]
+    manifest = json.loads(result.manifest_path.read_text())
+    assert manifest["render_validation"]["status"] == "passed"
+    assert manifest["render_validation"]["scene_images_valid"] is True
+    assert [beat["beat"] for beat in manifest["beat_durations"]] == [
+        "setup", "rising_tension", "turning_point", "resolution",
+    ]
+    assert manifest["output_metadata"]["width"] == 1080
+    assert manifest["output_metadata"]["height"] == 1920
+    assert manifest["output_metadata"]["fps"] == 30
+    assert manifest["output_metadata"]["pixel_format"] == "yuv420p"
 
 
 def test_run_story_disabled_skips_api_calls(monkeypatch):
@@ -716,51 +738,53 @@ def test_run_story_disabled_skips_api_calls(monkeypatch):
     assert session.calls == []
 
 
-def test_run_story_uses_image_fallback_and_still_writes_manifest(tmp_path, monkeypatch):
+def test_run_story_aborts_on_scene_failure_and_notifies_slack(tmp_path, monkeypatch):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
-    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 8.0)
-    monkeypatch.setattr(
-        auto_shorts, "render_vertical_video",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AutoShortsError("ffmpeg missing")),
-    )
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
     image_calls = []
+    events = []
 
     class BrokenImage:
         def generate(self, prompt, output_path):
             image_calls.append(output_path)
+            events.append("image")
             raise RuntimeError("provider quota")
 
     class Voiceover:
         def generate(self, narration, voice, output_path):
+            events.append("voiceover")
             output_path.write_bytes(b"audio")
             return output_path
 
-    with pytest.raises(AutoShortsError, match="ffmpeg missing"):
+    def fail_if_rendered(*args, **kwargs):
+        events.append("render")
+        raise AssertionError("FFmpeg must not run after scene failure")
+
+    monkeypatch.setattr(auto_shorts, "render_vertical_video", fail_if_rendered)
+    slack_session = FakeSession(Response(payload={"ok": True}))
+    with pytest.raises(AutoShortsError, match="scene image generation failed"):
         run_story(
             profile_config(tmp_path, notify=False),
-            session=FakeSession(),
+            session=slack_session,
             image_generator=BrokenImage(),
             voiceover_generator=Voiceover(),
         )
     run_dir = next((tmp_path / "new_channel" / "runs").iterdir())
-    assert len(list((run_dir / "images").glob("scene_*.png"))) == 4
-    assert json.loads((run_dir / "manifest.json").read_text())["status"] == "in_progress"
+    manifest = json.loads((run_dir / "manifest.json").read_text())
 
-    def finish_video(image_paths, story, durations, voiceover_path, output_path, *args, **kwargs):
-        output_path.write_bytes(b"video")
-        return output_path
-
-    monkeypatch.setattr(auto_shorts, "render_vertical_video", finish_video)
-    result = run_story(
-        profile_config(tmp_path, notify=False),
-        session=FakeSession(),
-        image_generator=BrokenImage(),
-        voiceover_generator=Voiceover(),
-    )
-    assert result is not None
-    assert result.video_path is not None
     assert len(image_calls) == 4
-    assert json.loads(result.manifest_path.read_text())["status"] == "completed"
+    assert events.count("image") == 4
+    assert "voiceover" not in events
+    assert "render" not in events
+    assert manifest["status"] == "failed"
+    assert len(manifest["scene_failures"]) == 4
+    assert slack_session.calls[0][0].endswith("/chat.postMessage")
+    message = slack_session.calls[0][1]["json"]["text"]
+    assert "*Channel:* new_channel" in message
+    assert "*Run:*" in message
+    assert "*Topic:* The Quiet Signal" in message
+    assert "provider quota" in message
 
 
 def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypatch):
@@ -774,6 +798,8 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     images = [run_dir / f"image-{index}.png" for index in range(4)]
+    for image_path in images:
+        save_patterned_image(image_path)
     calls = []
 
     def fake_run(command, cwd=None):
@@ -785,6 +811,7 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
 
     monkeypatch.setattr(auto_shorts.shutil, "which", lambda binary: f"/usr/bin/{binary}")
     monkeypatch.setattr(auto_shorts, "_run_media_command", fake_run)
+    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 2.0)
     config = AutoShortsConfig()
     output = run_dir / "story.mp4"
 
@@ -797,7 +824,34 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
     assert len(calls) == 6
     assert any("1080:1920" in " ".join(command) for command, _ in calls)
     assert any("yuv420p" in command for command, _ in calls)
+    scene_commands = [command for command, _ in calls[:4]]
+    assert all("-fps_mode" in command and "cfr" in command for command in scene_commands)
+    assert all("setsar=1" in " ".join(command) for command in scene_commands)
+    final_command = calls[-1][0]
+    assert "loudnorm=I=-16:LRA=11:TP=-1.5" in " ".join(final_command)
+    assert "+faststart" in final_command
     assert output.read_bytes() == b"mock-media"
+
+
+def test_render_rejects_flat_scene_and_invalid_duration_before_ffmpeg(tmp_path, monkeypatch):
+    story = StoryScript(
+        "Test",
+        (StoryScene("setup", "Narration", "Caption", "visual"),),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    image_path = run_dir / "flat.png"
+    Image.new("RGB", (20, 20), color=(10, 20, 30)).save(image_path)
+    monkeypatch.setattr(
+        auto_shorts, "_run_media_command",
+        lambda *args, **kwargs: pytest.fail("FFmpeg ran before image validation"),
+    )
+
+    with pytest.raises(AutoShortsError, match="scene image validation failed"):
+        render_vertical_video(
+            [image_path], story, [2.0], None, run_dir / "out.mp4", run_dir,
+            AutoShortsConfig(),
+        )
 
 
 def test_cached_media_command_resolves_output_path_when_running_in_subdirectory(
@@ -847,7 +901,7 @@ def test_pollinations_client_uses_only_image_and_audio_endpoints():
     assert image_bytes == image
     assert audio_bytes == audio
     assert session.calls == []
-    assert session.get_calls[0][0].endswith("/image/a%20scene%20%2F%201")
+    assert session.get_calls[0][0].endswith("/image/a%20scene%201")
     assert session.get_calls[0][1]["headers"]["Authorization"] == "Bearer test-key"
     assert session.get_calls[0][1]["params"] == {
         "model": "flux", "width": 1080, "height": 1920, "seed": 42,
@@ -860,6 +914,7 @@ def test_pollinations_client_uses_only_image_and_audio_endpoints():
 
 def test_pollinations_image_generator_normalizes_vertical_png(tmp_path):
     source = Image.new("RGB", (300, 200), color=(200, 30, 20))
+    source.paste((10, 200, 50), (0, 0, 150, 100))
     payload = io.BytesIO()
     source.save(payload, format="PNG")
 
@@ -877,6 +932,66 @@ def test_pollinations_image_generator_normalizes_vertical_png(tmp_path):
         assert rendered.format == "PNG"
 
 
+def test_pollinations_image_request_sanitizes_prompt_and_logs_bad_request(caplog):
+    session = FakeSession(Response(status_code=400, content=b"invalid prompt details"))
+    client = auto_shorts.PollinationsClient(
+        "https://gen.pollinations.ai", "test-key", session
+    )
+
+    with pytest.raises(auto_shorts.ImageGenerationError) as error:
+        client.generate_image("Scene:\n50% of team #1!", "flux", 1080, 1920, 7)
+
+    prompt = unquote(session.get_calls[0][0].split("/image/", 1)[1])
+    assert "\n" not in prompt
+    assert "%" not in prompt
+    assert "#" not in prompt
+    assert error.value.status_code == 400
+    assert error.value.retryable is False
+    assert "HTTP 400" in caplog.text
+    assert "invalid prompt details" in caplog.text
+
+
+def test_pollinations_image_generator_retries_transient_failure(tmp_path, monkeypatch):
+    source = Image.new("RGB", (40, 40), color=(200, 30, 20))
+    source.paste((10, 200, 50), (0, 0, 20, 20))
+    payload = io.BytesIO()
+    source.save(payload, format="PNG")
+
+    class ImageClient:
+        calls = 0
+
+        def generate_image(self, prompt, model, width, height, seed):
+            self.calls += 1
+            if self.calls == 1:
+                raise auto_shorts.ImageGenerationError("temporary", status_code=503)
+            return payload.getvalue()
+
+    client = ImageClient()
+    monkeypatch.setattr(auto_shorts.time, "sleep", lambda delay: None)
+    output = tmp_path / "scene.png"
+
+    result = auto_shorts.PollinationsImageGenerator(client, "flux", 108, 192).generate(
+        "scene", output
+    )
+
+    assert result == output
+    assert client.calls == 2
+    assert auto_shorts._valid_cached_image(output)
+
+
+def test_cached_image_validation_rejects_flat_and_empty_images(tmp_path):
+    flat = tmp_path / "flat.png"
+    Image.new("RGB", (20, 20), color=(10, 20, 30)).save(flat)
+    empty = tmp_path / "empty.png"
+    empty.touch()
+    patterned = tmp_path / "patterned.png"
+    save_patterned_image(patterned, (20, 20))
+
+    assert not auto_shorts._valid_cached_image(flat)
+    assert not auto_shorts._valid_cached_image(empty)
+    assert auto_shorts._valid_cached_image(patterned)
+
+
 def test_pillow_overlay_renders_readable_text_at_vertical_size(tmp_path):
     source = tmp_path / "source.png"
     Image.new("RGB", (640, 360), color=(30, 70, 90)).save(source)
@@ -888,7 +1003,8 @@ def test_pillow_overlay_renders_readable_text_at_vertical_size(tmp_path):
 
     with Image.open(result) as rendered:
         assert rendered.size == (1080, 1920)
-        assert rendered.getpixel((540, 1700)) != rendered.getpixel((10, 10))
+        assert rendered.getpixel((540, 1500)) != rendered.getpixel((10, 10))
+        assert rendered.getpixel((540, 1700)) == rendered.getpixel((10, 1700))
 
 
 def test_ffprobe_duration_is_read_from_exact_command_output(tmp_path, monkeypatch):
@@ -939,7 +1055,7 @@ def test_failed_audio_retry_reuses_script_and_scene_images(tmp_path, monkeypatch
         def generate(self, prompt, output_path):
             image_calls.append(output_path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (108, 192), color=(20, 40, 60)).save(output_path)
+            save_patterned_image(output_path)
             return output_path
 
     first_session = FakeSession(Response(status_code=503, content=b"temporarily unavailable"))
@@ -986,6 +1102,46 @@ def test_20_second_sample_is_four_beats_and_45_to_55_words():
     with pytest.raises(AutoShortsError, match="45-55 words"):
         parse_story_script(story_response().json()["choices"][0]["message"]["content"],
                            word_range=(45, 55))
+
+
+def test_story_board_generation_prompt_uses_workplace_comeback_arc():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profile = select_channel(config, "story_board")
+
+    class PromptClient:
+        prompt = ""
+
+        def complete_json(self, prompt):
+            self.prompt = prompt
+            return json.loads(story_response().json()["choices"][0]["message"]["content"])
+
+    client = PromptClient()
+    auto_shorts.generate_story(client, profile, topic="A loyal employee")
+
+    for phrase in (
+        "workplace loyalty and earned-comeback story",
+        "reliable contributions and loyalty",
+        "reasonable boundary",
+        "client or workplace deadline",
+        "clear reckoning and comeback",
+        "Do not retell any existing video",
+    ):
+        assert phrase in " ".join(client.prompt.split())
+    assert "Nia" in profile.character_style_anchor
+
+
+def test_scene_prompt_removes_problematic_characters_and_keeps_style_anchor():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profile = select_channel(config, "story_board")
+    scene = StoryScene("setup", "Narration", "Caption", "Nia arrives:\n50% ready #1!")
+
+    prompt = auto_shorts._scene_prompt(profile, scene)
+
+    assert "\n" not in prompt
+    assert "%" not in prompt
+    assert "#" not in prompt
+    assert "Nia" in prompt
+    assert "2D comic panel art style" in prompt
 
 
 def test_slack_file_uploader_uses_external_upload_flow(tmp_path):
@@ -1103,7 +1259,7 @@ def test_run_story_uploads_video_and_records_slack_status(tmp_path, monkeypatch)
     class Images:
         def generate(self, prompt, output_path):
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (108, 192), color=(20, 40, 60)).save(output_path)
+            save_patterned_image(output_path)
             return output_path
 
     class Voiceover:
@@ -1129,7 +1285,10 @@ def test_run_story_uploads_video_and_records_slack_status(tmp_path, monkeypatch)
     assert result.video_path and result.video_path.is_file()
     manifest = json.loads(result.manifest_path.read_text())
     assert manifest["slack_upload"]["status"] == "uploaded"
-    assert session.calls[-1][0].endswith("/files.completeUploadExternal")
+    assert any(
+        call[0].endswith("/files.completeUploadExternal") for call in session.calls
+    )
+    assert session.calls[-1][0].endswith("/chat.postMessage")
 
 
 def test_google_drive_upload_failure_is_non_blocking_and_recorded(
@@ -1145,7 +1304,7 @@ def test_google_drive_upload_failure_is_non_blocking_and_recorded(
     class Images:
         def generate(self, prompt, output_path):
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (108, 192), color=(20, 40, 60)).save(output_path)
+            save_patterned_image(output_path)
             return output_path
 
     class Voiceover:
@@ -1430,7 +1589,7 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
         def generate(self, prompt, output_path):
             image_calls.append(prompt)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (108, 192), color=(25, 70, 120)).save(output_path)
+            save_patterned_image(output_path)
             return output_path
 
     class Voiceover:
@@ -1446,7 +1605,11 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
         output.write_bytes(b"mock-mp4")
         return output
 
-    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 22.0)
+    monkeypatch.setattr(
+        auto_shorts,
+        "probe_duration",
+        lambda path, binary: 20.0 if path.name == "final_short.mp4" else 22.0,
+    )
     monkeypatch.setattr(auto_shorts, "render_vertical_video", fake_render)
 
     result = run_story(

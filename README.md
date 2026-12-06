@@ -198,10 +198,11 @@ or depend on `auto_shorts.py`.
 `auto_shorts.py` is independent of the daily trends pipeline. It selects a channel profile, uses
 the shared Google GenAI text client for topic/idea and four-beat story generation, and uses
 Pollinations only for scene images and narration audio. Pillow draws the captions and FFmpeg
-assembles a vertical MP4. Set `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` (and
+assembles a vertical MP4 with subtle per-scene zoom/pan, constant 30fps `yuv420p` output,
+normalized narration, and fast-start metadata. Set `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` (and
 `SLACK_WEBHOOK_URL` if profile notifications are enabled). To upload the completed MP4, configure
 `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` for the same Slack channel. The bot needs the `files:write`
-scope and must be a member of that channel. Run:
+and `chat:write` scopes and must be a member of that channel. Run:
 
 ```bash
 python auto_shorts.py --config config.yaml --channel new_channel
@@ -255,8 +256,13 @@ skipped with a warning and video generation still completes. Otherwise, each com
 uploaded directly through the Google Drive API as
 `<channel>_<run_id>_final_short.mp4`; its status and file ID are recorded in `manifest.json`.
 
-Pollinations image failures use local Pillow graphic cards; failed text/audio requests leave
-completed files cached so a retry can resume.
+Pollinations scene images are retried when appropriate and validated with Pillow. If any beat
+still has a missing, corrupt, empty, or flat image, the run is marked failed before voiceover or
+FFmpeg assembly. When `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` are configured, the generator
+sends a Slack message for scene-generation failures and successful runs; missing or failing Slack
+notifications do not fail video generation. The `story_board` profile generates original workplace
+loyalty-and-comeback arcs with a consistent recurring character and captions kept above the lower
+safe zone.
 
 ## Project layout
 

@@ -8,12 +8,15 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import sys
 import threading
 import subprocess
+import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,9 +31,10 @@ from dotenv import load_dotenv
 from google.auth.exceptions import GoogleAuthError
 from google.oauth2.credentials import Credentials as OAuthCredentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import Error as GoogleApiError
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from . import slack
 from .llm import FallbackLlm, LlmError, build_gemini_llm
@@ -44,7 +48,29 @@ class AutoShortsError(RuntimeError):
 
 
 class ImageGenerationError(RuntimeError):
-    """Raised when Gemini cannot return an image."""
+    """Raised when an image provider cannot return a usable image."""
+
+    def __init__(
+        self, message: str, *, status_code: int | None = None, retryable: bool | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = (
+            retryable
+            if retryable is not None
+            else status_code is None or status_code == 429 or status_code >= 500
+        )
+
+
+class SceneImageGenerationError(AutoShortsError):
+    """Raised when one or more requested scene images are unusable."""
+
+    def __init__(self, failures: list[tuple[int, str, str]]) -> None:
+        self.failures = tuple(failures)
+        details = "; ".join(
+            f"scene {index} ({beat}): {message}" for index, beat, message in failures
+        )
+        super().__init__(f"scene image generation failed: {details}")
 
 
 class GoogleDriveUploadError(AutoShortsError):
@@ -244,7 +270,13 @@ class GoogleDriveUploader:
             raise GoogleDriveUploadError(
                 f"Google Drive API returned HTTP {status}"
             ) from exc
-        except (GoogleAuthError, httplib2.HttpLib2Error, OSError, ValueError) as exc:
+        except (
+            GoogleApiError,
+            GoogleAuthError,
+            httplib2.HttpLib2Error,
+            OSError,
+            ValueError,
+        ) as exc:
             raise GoogleDriveUploadError(
                 f"Google Drive upload failed ({type(exc).__name__}): {exc}"
             ) from exc
@@ -298,6 +330,12 @@ class SlackFileUploader:
             error = result.get("error", "unexpected response") if isinstance(result, dict) else "unexpected response"
             raise AutoShortsError(f"Slack {method} failed: {error}")
         return result
+
+    def send_message(self, message: str) -> None:
+        self._api_post(
+            "chat.postMessage",
+            json_payload={"channel": self.channel_id, "text": message},
+        )
 
     def upload(self, file_path: Path, title: str, initial_comment: str) -> None:
         try:
@@ -664,6 +702,28 @@ def _post_gemini(session: requests.Session, api_key: str, model: str, payload: d
     )
 
 
+def _sanitize_pollinations_prompt(prompt: str, *, max_length: int = 700) -> str:
+    normalized = unicodedata.normalize("NFKC", prompt)
+    safe_chars = []
+    for char in normalized:
+        if unicodedata.category(char).startswith("C"):
+            safe_chars.append(" ")
+        elif char.isalnum() or char in " ,.-'()":
+            safe_chars.append(char)
+        else:
+            safe_chars.append(" ")
+    return " ".join("".join(safe_chars).split())[:max_length].rstrip()
+
+
+def _response_snippet(response: requests.Response, max_length: int = 300) -> str:
+    text = getattr(response, "text", "")
+    if not isinstance(text, str) or not text:
+        content = getattr(response, "content", b"")
+        text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else ""
+    text = " ".join(text.split())
+    return text[:max_length] or "<empty response>"
+
+
 class PollinationsClient:
     """Pollinations adapter restricted to image and voiceover media endpoints."""
 
@@ -680,6 +740,20 @@ class PollinationsClient:
 
     def generate_image(self, prompt: str, model: str, width: int, height: int,
                        seed: int) -> bytes:
+        prompt = _sanitize_pollinations_prompt(prompt)
+        if not prompt:
+            raise ImageGenerationError(
+                "Pollinations image prompt is empty after sanitization", retryable=False
+            )
+        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", model):
+            raise ImageGenerationError("Pollinations image model is invalid", retryable=False)
+        if any(
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+            for value in (width, height)
+        ):
+            raise ImageGenerationError(
+                "Pollinations image dimensions must be positive integers", retryable=False
+            )
         url = f"{self.base_url}/image/{quote(prompt, safe='')}"
         try:
             response = self.session.get(
@@ -693,8 +767,20 @@ class PollinationsClient:
                 f"Pollinations image request failed: {type(exc).__name__}"
             ) from exc
         if response.status_code != 200 or not response.content:
+            snippet = _response_snippet(response)
+            retryable = (
+                response.status_code == 429
+                or response.status_code >= 500
+                or response.status_code == 200
+            )
+            if response.status_code == 400:
+                log.error(
+                    "Pollinations image request failed (HTTP 400), response: %s", snippet
+                )
             raise ImageGenerationError(
-                f"Pollinations image request failed (HTTP {response.status_code})"
+                f"Pollinations image request failed (HTTP {response.status_code}): {snippet}",
+                status_code=response.status_code,
+                retryable=retryable,
             )
         return response.content
 
@@ -724,6 +810,8 @@ class PollinationsClient:
 class PollinationsImageGenerator:
     """Image provider that validates and normalizes Pollinations output before caching it."""
 
+    _MAX_ATTEMPTS = 3
+
     def __init__(self, client: PollinationsClient, model: str, width: int,
                  height: int) -> None:
         self.client = client
@@ -732,25 +820,56 @@ class PollinationsImageGenerator:
         self.height = height
 
     def generate(self, prompt: str, output_path: Path) -> Path:
-        image_bytes = self.client.generate_image(
-            prompt,
-            self.model,
-            self.width,
-            self.height,
-            seed=int.from_bytes(hashlib.sha256(str(output_path).encode()).digest()[:4], "big"),
+        prompt = _sanitize_pollinations_prompt(prompt)
+        if not prompt:
+            raise ImageGenerationError(
+                "Pollinations image prompt is empty after sanitization", retryable=False
+            )
+        seed = int.from_bytes(
+            hashlib.sha256(str(output_path).encode()).digest()[:4], "big"
         )
-        try:
-            with Image.open(io.BytesIO(image_bytes)) as source:
-                image = ImageOps.fit(
-                    source.convert("RGB"),
-                    (self.width, self.height),
-                    method=Image.Resampling.LANCZOS,
+        for attempt in range(1, self._MAX_ATTEMPTS + 1):
+            try:
+                image_bytes = self.client.generate_image(
+                    prompt, self.model, self.width, self.height, seed=seed
                 )
-        except (OSError, ValueError) as exc:
-            raise ImageGenerationError("Pollinations returned invalid image data") from exc
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        image.save(output_path, format="PNG", optimize=True)
-        return output_path
+                try:
+                    with Image.open(io.BytesIO(image_bytes)) as source:
+                        image = ImageOps.fit(
+                            source.convert("RGB"),
+                            (self.width, self.height),
+                            method=Image.Resampling.LANCZOS,
+                        )
+                except (OSError, ValueError) as exc:
+                    raise ImageGenerationError(
+                        "Pollinations returned invalid image data"
+                    ) from exc
+
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    image.save(output_path, format="PNG", optimize=True)
+                except OSError as exc:
+                    raise ImageGenerationError(
+                        f"could not save Pollinations image to {output_path}"
+                    ) from exc
+                if not _valid_cached_image(output_path):
+                    raise ImageGenerationError(
+                        "Pollinations returned a blank or flat image"
+                    )
+                return output_path
+            except ImageGenerationError as exc:
+                if attempt >= self._MAX_ATTEMPTS or not exc.retryable:
+                    raise
+                delay = min(0.25 * attempt, 1.0)
+                log.warning(
+                    "Pollinations image attempt %s/%s failed; retrying in %.2fs: %s",
+                    attempt,
+                    self._MAX_ATTEMPTS,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+        raise ImageGenerationError("Pollinations image generation exhausted retries")
 
 
 def generate_topic(client: FallbackLlm, niche: str) -> GeneratedTopic:
@@ -883,6 +1002,19 @@ def generate_story(client: FallbackLlm, profile: ChannelProfile,
         "and a consistent flat-color palette in every scene."
         if max_seconds == 20 else ""
     )
+    workplace_arc = ""
+    if profile.name == "story_board":
+        workplace_arc = """
+Story arc for this channel: write an original workplace loyalty and earned-comeback story.
+Setup: establish the employee's reliable contributions and loyalty.
+Rising tension: management dismisses those contributions, takes credit, or ignores a reasonable
+boundary. Keep the conflict believable and focused on work.
+Turning point: a client or workplace deadline exposes the cost of management's choices; the
+employee responds professionally rather than sabotaging anyone.
+Resolution: show a clear reckoning and comeback through recognition, a better role, or a new
+opportunity. Keep the employee's appearance and defining details consistent in every scene.
+Do not retell any existing video, copy dialogue, or use real people or companies.
+""".strip()
     prompt = f"""
 Create an original short vertical-video story for a channel in this niche:
 {profile.niche}
@@ -896,6 +1028,7 @@ Character / visual continuity anchor (repeat its relevant details in every scene
 {idea_request}
 {timing_request}
 {comic_request}
+{workplace_arc}
 
 Return JSON only, in this shape:
 {{
@@ -909,10 +1042,11 @@ Return JSON only, in this shape:
 }}
 
 Write exactly four scenes, one per beat in the order shown. Keep overlay_text concise (ideally
-under eight words). Make every scene_prompt specific to its beat, but repeat the character anchor
-and art direction verbatim so the main character looks consistent in each image. Scene prompts
-must describe visuals only: no text, no watermarks, and no speech bubbles. Do not write factual
-claims about real people or current events unless supported by the supplied topic.
+under eight words), readable, and positioned in the lower safe zone. Make every scene_prompt
+specific to its beat, but repeat the character anchor and art direction verbatim so the main
+character looks consistent in each image. Scene prompts must describe visuals only: no text,
+watermarks, or speech bubbles. Do not write factual claims about real people or current events
+unless supported by the supplied topic.
 """.strip()
     try:
         data = client.complete_json(prompt)
@@ -951,30 +1085,6 @@ class ElevenLabsVoiceoverGenerator:
         except OSError as exc:
             raise AutoShortsError(f"cannot save voiceover to {output_path}: {exc}") from exc
         return output_path
-
-
-def generate_fallback_image(caption: str, output_path: Path, width: int, height: int) -> Path:
-    """Create a clean branded-neutral card when a scene image provider fails."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    image = Image.new("RGB", (width, height), color=(14, 25, 43))
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((0, int(height * 0.70), width, height), fill=(24, 49, 72))
-    draw.rectangle((int(width * 0.08), int(height * 0.18), int(width * 0.92), int(height * 0.19)),
-                   fill=(94, 186, 208))
-    font = _load_overlay_font(max(32, width // 18))
-    lines = _wrap_overlay_text(caption, font, width - width // 8) or ["Story scene"]
-    text = "\n".join(lines[:6])
-    draw.multiline_text(
-        (width // 2, height // 2),
-        text,
-        fill=(245, 248, 250),
-        font=font,
-        spacing=12,
-        align="center",
-        anchor="mm",
-    )
-    image.save(output_path, format="PNG")
-    return output_path
 
 
 def _load_overlay_font(size: int) -> ImageFont.ImageFont:
@@ -1017,7 +1127,8 @@ def render_overlay_image(source_path: Path, overlay_text: str, output_path: Path
     line_height = int(font_size * 1.25)
     padding = max(28, width // 28)
     box_height = len(lines) * line_height + 2 * padding
-    top = height - box_height - max(100, height // 14)
+    bottom_safe_zone = max(180, height // 8)
+    top = height - box_height - bottom_safe_zone
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -1047,13 +1158,22 @@ def render_overlay_image(source_path: Path, overlay_text: str, output_path: Path
 
 
 def _scene_prompt(profile: ChannelProfile, scene: StoryScene, comic_style: bool = False) -> str:
-    prompt = (
-        f"{scene.visual_prompt}\nVisual style: {profile.story_style}\n"
-        f"Character continuity: {profile.character_style_anchor}"
+    details = _sanitize_pollinations_prompt(scene.visual_prompt, max_length=280)
+    style = _sanitize_pollinations_prompt(profile.story_style, max_length=140)
+    character = _sanitize_pollinations_prompt(
+        profile.character_style_anchor, max_length=180
     )
-    if comic_style:
-        prompt += "\nRender as a 2D comic panel with bold clean outlines and flat cel colors."
-    return prompt
+    parts = [
+        f"Scene: {details}",
+        f"Visual style: {style}",
+        f"Character continuity: {character}",
+    ]
+    if comic_style or profile.name == "story_board":
+        parts.append(
+            "2D comic panel art style, clean expressive line art, bold outlines, flat cel colors"
+        )
+    parts.append("Portrait composition, no text, no watermark")
+    return _sanitize_pollinations_prompt(" ".join(parts))
 
 
 def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_dir: Path,
@@ -1061,10 +1181,9 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
                           max_images: int | None = None,
                           comic_style: bool = False,
                           ) -> tuple[list[Path], list[str]]:
-    """Generate at most max_images; resume cached images and reuse them across remaining beats."""
+    """Generate validated scene images; never substitute a graphic card for a failed scene."""
     output_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[int, Path] = {}
-    warnings: dict[int, str] = {}
     scene_count = len(story.scenes)
     image_limit = min(max_images or scene_count, scene_count)
     if image_limit == 1:
@@ -1078,16 +1197,12 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
     pending: dict[int, Path] = {}
     for index in selected:
         image_path = output_dir / f"scene_{index:02d}.png"
-        if image_path.is_file():
-            try:
-                with Image.open(image_path) as cached:
-                    cached.verify()
-                paths[index] = image_path
-                continue
-            except (OSError, ValueError):
-                pass
+        if _valid_cached_image(image_path):
+            paths[index] = image_path
+            continue
         pending[index] = image_path
 
+    failures: list[tuple[int, str, str]] = []
     with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(pending)))) as executor:
         futures = {
             executor.submit(
@@ -1100,26 +1215,32 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
         for future in as_completed(futures):
             index = futures[future]
             try:
-                paths[index] = future.result()
-            except Exception as exc:
-                fallback = pending[index]
-                try:
-                    paths[index] = generate_fallback_image(
-                        story.scenes[index - 1].caption_text, fallback, width, height
+                image_path = future.result()
+                if not _valid_cached_image(image_path):
+                    raise ImageGenerationError(
+                        f"scene {index} image is empty, flat, or invalid"
                     )
-                    warnings[index] = f"Scene {index} image used fallback card: {exc}"
-                except Exception as fallback_exc:
-                    raise AutoShortsError(
-                        f"scene {index} image failed and fallback could not be created: {fallback_exc}"
-                    ) from fallback_exc
+                paths[index] = image_path
+            except Exception as exc:
+                failures.append(
+                    (index, story.scenes[index - 1].beat, f"{type(exc).__name__}: {exc}")
+                )
+    if failures:
+        raise SceneImageGenerationError(sorted(failures))
+
     scene_paths: list[Path] = []
     for index in range(1, scene_count + 1):
         if index in paths:
             scene_paths.append(paths[index])
         else:
             nearest = min(selected, key=lambda source_index: abs(source_index - index))
-            scene_paths.append(paths[nearest])
-    return scene_paths, [warnings[i] for i in sorted(warnings)]
+            reused_path = paths[nearest]
+            if not _valid_cached_image(reused_path):
+                raise SceneImageGenerationError(
+                    [(index, story.scenes[index - 1].beat, "mapped image is invalid")]
+                )
+            scene_paths.append(reused_path)
+    return scene_paths, []
 
 
 def allocate_scene_durations(scenes: tuple[StoryScene, ...] | list[StoryScene],
@@ -1167,7 +1288,7 @@ def probe_duration(media_path: Path, ffprobe_binary: str = "ffprobe") -> float:
         duration = float(result.stdout.strip())
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise AutoShortsError(f"could not measure media duration for {media_path}: {exc}") from exc
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         raise AutoShortsError(f"ffprobe returned an invalid duration for {media_path}")
     return duration
 
@@ -1179,6 +1300,16 @@ def render_vertical_video(image_paths: list[Path], story: StoryScript, durations
     """Render cached scene motion clips, concatenate them, and mux the narration."""
     if len(image_paths) != len(story.scenes) or len(durations) != len(story.scenes):
         raise AutoShortsError("every story scene must have an image and duration")
+    invalid_images = [
+        scene.beat for scene, path in zip(story.scenes, image_paths)
+        if not _valid_cached_image(path)
+    ]
+    if invalid_images:
+        raise AutoShortsError(
+            f"scene image validation failed before render: {', '.join(invalid_images)}"
+        )
+    if any(not math.isfinite(duration) or duration <= 0 for duration in durations):
+        raise AutoShortsError("every scene duration must be finite and positive")
     check_media_tools(ffmpeg_binary=config.ffmpeg_binary, ffprobe_binary=None)
 
     clip_dir = run_dir / "clips"
@@ -1190,22 +1321,37 @@ def render_vertical_video(image_paths: list[Path], story: StoryScript, durations
             clip_paths.append(clip_path)
             continue
         frame_count = max(1, round(duration * config.fps))
+        frame_denominator = max(1, frame_count - 1)
+        x_start, x_end = (0.34, 0.60) if index % 2 else (0.60, 0.34)
+        y_start, y_end = (0.40, 0.54) if index % 2 else (0.54, 0.40)
         video_filter = (
             f"scale={config.video_width}:{config.video_height}:force_original_aspect_ratio=increase,"
             f"crop={config.video_width}:{config.video_height},"
-            f"zoompan=z='min(zoom+0.0004,1.04)':"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
+            f"zoompan=z='min(1+on*0.04/{frame_denominator},1.04)':"
+            f"x='(iw-iw/zoom)*({x_start:.2f}+({x_end - x_start:.2f})*on/{frame_denominator})':"
+            f"y='(ih-ih/zoom)*({y_start:.2f}+({y_end - y_start:.2f})*on/{frame_denominator})':d=1:"
             f"s={config.video_width}x{config.video_height}:fps={config.fps},"
-            "format=yuv420p"
+            "setsar=1,format=yuv420p"
         )
         command = [
             config.ffmpeg_binary, "-y", "-loop", "1", "-framerate", str(config.fps),
             "-i", str(image_path), "-vf", video_filter, "-frames:v", str(frame_count),
-            "-r", str(config.fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+            "-r", str(config.fps), "-fps_mode", "cfr",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
             str(clip_path),
         ]
         _run_cached_media_command(command, clip_path)
         clip_paths.append(clip_path)
+
+    frame_tolerance = 1.0 / config.fps
+    for index, (clip_path, target_duration) in enumerate(zip(clip_paths, durations), 1):
+        measured_duration = probe_duration(clip_path, config.ffprobe_binary)
+        expected_duration = round(target_duration * config.fps) / config.fps
+        if abs(measured_duration - expected_duration) > frame_tolerance:
+            raise AutoShortsError(
+                f"scene {index} clip duration mismatch: expected about "
+                f"{expected_duration:.3f}s, ffprobe measured {measured_duration:.3f}s"
+            )
 
     concat_path = clip_dir / "clips.txt"
     concat_path.write_text(
@@ -1230,13 +1376,13 @@ def render_vertical_video(image_paths: list[Path], story: StoryScript, durations
             speed /= 2.0
         if speed > 1.001:
             audio_filters.append(f"atempo={speed:.5f}")
+        audio_filters.append("loudnorm=I=-16:LRA=11:TP=-1.5")
         command = [
             config.ffmpeg_binary, "-y", "-i", str(silent_video), "-i", str(voiceover_path),
             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
             "-b:a", "192k",
         ]
-        if audio_filters:
-            command.extend(["-af", ",".join(audio_filters)])
+        command.extend(["-af", ",".join(audio_filters)])
         if max_seconds:
             command.extend(["-t", str(max_seconds)])
         command.extend(["-shortest", "-movflags", "+faststart", str(output_path)])
@@ -1408,10 +1554,16 @@ def _clear_active_run(profile: ChannelProfile, run_id: str) -> None:
 
 def _valid_cached_image(path: Path) -> bool:
     try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
         with Image.open(path) as image:
             image.verify()
-        return True
-    except (OSError, ValueError):
+        with Image.open(path) as image:
+            if image.width <= 0 or image.height <= 0:
+                return False
+            stats = ImageStat.Stat(image.convert("RGB"))
+            return max(stats.stddev, default=0.0) > 2.0
+    except (OSError, ValueError, ZeroDivisionError):
         return False
 
 
@@ -1700,10 +1852,11 @@ def run_story(
     channel_id_env = upload_settings.get("channel_id_env", "SLACK_CHANNEL_ID")
     bot_token = os.environ.get(bot_token_env, "").strip()
     slack_channel_id = os.environ.get(channel_id_env, "").strip()
-    uploader = (
+    slack_bot_client = (
         SlackFileUploader(bot_token, slack_channel_id, session)
-        if upload_enabled and bot_token and slack_channel_id else None
+        if bot_token and slack_channel_id else None
     )
+    uploader = slack_bot_client if upload_enabled else None
 
     script_cached = script_path.is_file() and not force
     selected_topic = topic or metadata.get("selected_topic")
@@ -1805,7 +1958,7 @@ def run_story(
             completed_manifest["warnings"] = cached_warnings
             completed_manifest["slack_upload"] = {"status": upload_status}
             _write_json(manifest_path, completed_manifest)
-            if notifier:
+            if notifier and not slack_bot_client:
                 try:
                     notifier.send(
                         f":white_check_mark: auto_shorts completed"
@@ -1842,6 +1995,10 @@ def run_story(
     audio_duration: float | None = None
     video_duration: float | None = None
     slack_upload_status = "pending" if upload_enabled else "not_enabled"
+    scene_failures: list[dict[str, str | int]] = []
+    beat_durations: list[dict[str, Any]] = []
+    render_validation: dict[str, Any] = {"status": "pending"}
+    output_metadata: dict[str, Any] | None = None
 
     def write_manifest(status: str) -> None:
         _write_json(manifest_path, {
@@ -1861,8 +2018,60 @@ def run_story(
             "final_video": str(run_dir / "final_short.mp4"),
             "slack_upload": {"status": slack_upload_status},
             "google_drive_upload": google_drive_upload_record,
+            "scene_failures": scene_failures,
+            "beat_durations": beat_durations,
+            "render_validation": render_validation,
+            "output_metadata": output_metadata,
             "warnings": warnings,
         })
+
+    def abort_scene_run(exc: SceneImageGenerationError) -> None:
+        nonlocal slack_upload_status
+        scene_failures[:] = [
+            {"scene": index, "beat": beat, "error": message}
+            for index, beat, message in exc.failures
+        ]
+        warnings.append(str(exc))
+        slack_upload_status = "not_attempted"
+        render_validation.update({"status": "failed", "scene_images_valid": False})
+        write_manifest("failed")
+        if slack_bot_client:
+            failed_beats = "\n".join(
+                f"• Scene {index} ({slack.esc(beat)}): {slack.esc(message)}"
+                for index, beat, message in exc.failures
+            )
+            try:
+                slack_bot_client.send_message(
+                    f":x: auto_shorts aborted during scene generation\n"
+                    f"*Channel:* {slack.esc(profile.name)}\n"
+                    f"*Run:* `{slack.esc(run_id)}`\n"
+                    f"*Topic:* {slack.esc(story.title)}\n"
+                    f"*Failed beats:*\n{failed_beats}"
+                )
+            except Exception as notify_exc:
+                warnings.append(f"Slack scene-failure notification failed: {notify_exc}")
+                write_manifest("failed")
+        raise AutoShortsError(str(exc)) from exc
+
+    def abort_pre_render_validation(message: str, details: dict[str, Any]) -> None:
+        nonlocal slack_upload_status
+        render_validation.update({"status": "failed", **details})
+        warnings.append(message)
+        slack_upload_status = "not_attempted"
+        write_manifest("failed")
+        if slack_bot_client:
+            try:
+                slack_bot_client.send_message(
+                    f":x: auto_shorts pre-render validation failed\n"
+                    f"*Channel:* {slack.esc(profile.name)}\n"
+                    f"*Run:* `{slack.esc(run_id)}`\n"
+                    f"*Topic:* {slack.esc(story.title)}\n"
+                    f"*Details:* {slack.esc(message)}"
+                )
+            except Exception as notify_exc:
+                warnings.append(f"Slack pre-render notification failed: {notify_exc}")
+                write_manifest("failed")
+        raise AutoShortsError(message)
 
     if script_only:
         google_drive_upload_record = {"status": "not_applicable"}
@@ -1876,13 +2085,24 @@ def run_story(
     generator = image_generator or PollinationsImageGenerator(
         provider, profile.image_model, config.video_width, config.video_height
     )
-    image_paths, image_warnings = generate_scene_images(
-        story, profile, run_dir / "images", generator,
-        config.video_width, config.video_height, config.max_workers,
-        max_images=profile.max_images_per_run,
-        comic_style=max_seconds == 20,
-    )
+    try:
+        image_paths, image_warnings = generate_scene_images(
+            story, profile, run_dir / "images", generator,
+            config.video_width, config.video_height, config.max_workers,
+            max_images=profile.max_images_per_run,
+            comic_style=max_seconds == 20,
+        )
+    except SceneImageGenerationError as exc:
+        abort_scene_run(exc)
     warnings.extend(image_warnings)
+
+    invalid_images = [
+        (index, scene.beat, "scene image became invalid before overlay rendering")
+        for index, (scene, image_path) in enumerate(zip(story.scenes, image_paths), 1)
+        if not _valid_cached_image(image_path)
+    ]
+    if invalid_images:
+        abort_scene_run(SceneImageGenerationError(invalid_images))
 
     overlay_paths: list[Path] = []
     for index, (scene, image_path) in enumerate(zip(story.scenes, image_paths), 1):
@@ -1893,6 +2113,14 @@ def run_story(
                 config.video_width, config.video_height,
             )
         overlay_paths.append(overlay_path)
+
+    invalid_overlays = [
+        (index, scene.beat, "rendered overlay image is invalid")
+        for index, (scene, overlay_path) in enumerate(zip(story.scenes, overlay_paths), 1)
+        if not _valid_cached_image(overlay_path)
+    ]
+    if invalid_overlays:
+        abort_scene_run(SceneImageGenerationError(invalid_overlays))
 
     narration = " ".join(scene.narration for scene in story.scenes)
     voiceover_path = run_dir / "voiceover.mp3"
@@ -1913,9 +2141,57 @@ def run_story(
             write_manifest("in_progress")
             raise AutoShortsError(str(exc)) from exc
 
-    audio_duration = probe_duration(voiceover_path, config.ffprobe_binary)
+    try:
+        audio_duration = probe_duration(voiceover_path, config.ffprobe_binary)
+    except AutoShortsError as exc:
+        abort_pre_render_validation(
+            str(exc), {"scene_images_valid": True, "voiceover_duration_valid": False}
+        )
     video_duration = min(audio_duration, float(max_seconds)) if max_seconds else audio_duration
     durations = allocate_scene_durations(story.scenes, video_duration)
+    duration_sum = sum(durations)
+    duration_sum_valid = (
+        math.isfinite(duration_sum)
+        and math.isclose(duration_sum, video_duration, rel_tol=0, abs_tol=1e-6)
+    )
+    if (
+        len(durations) != len(story.scenes)
+        or any(not math.isfinite(value) or value <= 0 for value in durations)
+        or not duration_sum_valid
+    ):
+        abort_pre_render_validation(
+            "beat duration validation failed before video assembly",
+            {
+                "scene_images_valid": True,
+                "voiceover_duration_valid": True,
+                "beat_durations_valid": False,
+                "beat_duration_sum_seconds": (
+                    duration_sum if math.isfinite(duration_sum) else None
+                ),
+            },
+        )
+
+    beat_durations = [
+        {
+            "beat": scene.beat,
+            "duration_seconds": round(duration, 6),
+            "image": str(image_path),
+            "overlay": str(overlay_path),
+        }
+        for scene, duration, image_path, overlay_path in zip(
+            story.scenes, durations, image_paths, overlay_paths
+        )
+    ]
+    render_validation.update({
+        "status": "passed",
+        "scene_images_valid": True,
+        "overlay_images_valid": True,
+        "voiceover_duration_valid": True,
+        "voiceover_duration_seconds": audio_duration,
+        "beat_durations_valid": True,
+        "beat_duration_sum_seconds": duration_sum,
+    })
+    write_manifest("in_progress")
 
     try:
         render_vertical_video(
@@ -1926,6 +2202,39 @@ def run_story(
         warnings.append(f"Video assembly failed and is cached for retry: {exc}")
         write_manifest("in_progress")
         raise AutoShortsError(str(exc)) from exc
+
+    try:
+        final_video_duration = probe_duration(final_video, config.ffprobe_binary)
+        final_video_size = final_video.stat().st_size
+        if final_video_size <= 0:
+            raise AutoShortsError("FFmpeg produced an empty final video")
+        allowed_duration_delta = max(0.1, 1.0 / config.fps)
+        if abs(final_video_duration - video_duration) > allowed_duration_delta:
+            raise AutoShortsError(
+                f"final video duration mismatch: expected about {video_duration:.3f}s, "
+                f"ffprobe measured {final_video_duration:.3f}s"
+            )
+    except (AutoShortsError, OSError) as exc:
+        abort_pre_render_validation(
+            f"final video validation failed: {exc}",
+            {
+                "scene_images_valid": True,
+                "voiceover_duration_valid": True,
+                "beat_durations_valid": True,
+                "output_video_valid": False,
+            },
+        )
+    output_metadata = {
+        "path": str(final_video),
+        "size_bytes": final_video_size,
+        "duration_seconds": final_video_duration,
+        "width": config.video_width,
+        "height": config.video_height,
+        "fps": config.fps,
+        "pixel_format": "yuv420p",
+        "container": "mp4",
+    }
+    render_validation["output_video_valid"] = True
 
     if upload_enabled:
         if uploader is None:
@@ -1955,7 +2264,19 @@ def run_story(
         final_video, profile.name, run_id, google_drive_uploader, warnings
     )
     write_manifest("completed")
-    if notifier:
+    if slack_bot_client:
+        try:
+            slack_bot_client.send_message(
+                f":white_check_mark: auto_shorts completed\n"
+                f"*Channel:* {slack.esc(profile.name)}\n"
+                f"*Run:* `{slack.esc(run_id)}`\n"
+                f"*Topic:* {slack.esc(story.title)}\n"
+                f"*Video:* {slack.esc(str(final_video))}"
+            )
+        except Exception as exc:
+            warnings.append(f"Slack completion notification failed: {exc}")
+            write_manifest("completed")
+    if notifier and not slack_bot_client:
         status = "completed" if not warnings else "completed with warnings"
         image_text = ", ".join(str(path) for path in image_paths) or "none"
         warning_text = "\n".join(f"• {slack.esc(warning)}" for warning in warnings) or "None"
