@@ -800,6 +800,36 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
     assert output.read_bytes() == b"mock-media"
 
 
+def test_cached_media_command_resolves_output_path_when_running_in_subdirectory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    run_dir = Path("output/shorts_runs/new_channel/runs/run-1")
+    clip_dir = run_dir / "clips"
+    clip_dir.mkdir(parents=True)
+    output_path = run_dir / "silent.mp4"
+    observed = {}
+
+    def fake_run(command, cwd=None):
+        temporary_path = Path(command[-1])
+        observed["temporary_path"] = temporary_path
+        observed["cwd"] = cwd
+        temporary_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path.write_bytes(b"video")
+
+    monkeypatch.setattr(auto_shorts, "_run_media_command", fake_run)
+
+    auto_shorts._run_cached_media_command(
+        ["ffmpeg", "-i", "clips.txt", str(output_path)],
+        output_path,
+        cwd=clip_dir,
+    )
+
+    assert observed["temporary_path"].is_absolute()
+    assert observed["cwd"] == clip_dir
+    assert output_path.read_bytes() == b"video"
+
+
 def test_pollinations_client_uses_only_image_and_audio_endpoints():
     image = b"image-bytes"
     audio = b"audio-bytes"

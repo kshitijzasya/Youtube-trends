@@ -1176,6 +1176,7 @@ def render_vertical_video(image_paths: list[Path], story: StoryScript, durations
 
 def _run_cached_media_command(command: list[str], output_path: Path,
                               cwd: Path | None = None) -> None:
+    output_path = output_path.resolve()
     temporary_path = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
     temporary_command = [*command[:-1], str(temporary_path)]
     _run_media_command(temporary_command, cwd=cwd)
