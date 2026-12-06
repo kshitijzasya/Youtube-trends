@@ -31,6 +31,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate required secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import os
+
+          required = ("GEMINI_API_KEY", "POLLINATIONS_API_KEY")
+          missing = [name for name in required if not os.environ.get(name, "").strip()]
+          if missing:
+              names = ", ".join(missing)
+              print(f"::error title=Missing required Actions secrets::{names}")
+              raise SystemExit(
+                  f"Required secrets are missing: {names}. Add them to the YTAI_KEY "
+                  "environment or repository Actions secrets."
+              )
+          if not os.environ.get("SLACK_WEBHOOK_URL", "").strip():
+              print("::warning title=Slack notifications disabled::Add SLACK_WEBHOOK_URL to the YTAI_KEY environment or repository Actions secrets.")
+          PY
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -40,6 +62,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+          ffmpeg -version
+          ffprobe -version
 
       - name: Install Python dependencies
         run: pip install -r requirements.txt
@@ -71,20 +95,6 @@ jobs:
           key: auto-shorts-${{ steps.settings.outputs.channel }}-sample-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             auto-shorts-${{ steps.settings.outputs.channel }}-
-
-      - name: Validate media and notification secrets
-        env:
-          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: |
-          python - <<'PY'
-          import os
-
-          if not os.environ.get("POLLINATIONS_API_KEY", "").strip():
-              print("::warning title=Missing Actions secret::Add POLLINATIONS_API_KEY to the YTAI_KEY environment or repository Actions secrets.")
-          if not os.environ.get("SLACK_WEBHOOK_URL", "").strip():
-              print("::warning title=Slack notifications disabled::Add SLACK_WEBHOOK_URL to the YTAI_KEY environment or repository Actions secrets.")
-          PY
 
       - name: Generate 20-second story
         env:

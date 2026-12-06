@@ -1257,10 +1257,17 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
 
     assert channel_input["default"] == "story_board"
     assert channel_input["required"] is True
+    assert set(triggers) == {"workflow_dispatch"}
     steps = next(iter(workflow["jobs"].values()))["steps"]
     settings_step = next(step for step in steps if step.get("id") == "settings")
     generation_step = next(
         step for step in steps if step.get("name", "").startswith("Generate")
+    )
+    validation_step = next(
+        step for step in steps if step.get("name") == "Validate required secrets"
+    )
+    ffmpeg_step = next(
+        step for step in steps if step.get("name") == "Install FFmpeg and ffprobe"
     )
     artifact_step = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
 
@@ -1268,6 +1275,18 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     assert generation_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
     assert "--channel" in generation_step["run"]
     assert "steps.settings.outputs.channel" not in generation_step["run"]
+    assert generation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    assert generation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    assert validation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    assert validation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    assert "raise SystemExit" in validation_step["run"]
+    assert ffmpeg_step["run"].count("-version") == 2
+    if workflow_name == "auto-shorts.yml":
+        sample_input = triggers["workflow_dispatch"]["inputs"]["sample_20s"]
+        assert sample_input["type"] == "boolean"
+        assert sample_input["default"] is True
+        assert generation_step["env"]["SAMPLE_20S"] == "${{ inputs.sample_20s }}"
+        assert "--sample-20s" in generation_step["run"]
     assert artifact_step["if"] == "always()"
     assert "steps.settings.outputs.output_dir" in artifact_step["with"]["path"]
     assert artifact_step["with"]["path"].endswith("/**")
