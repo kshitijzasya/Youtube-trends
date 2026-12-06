@@ -702,12 +702,26 @@ def select_channel(config: AutoShortsConfig, name: str | None = None) -> Channel
     """Resolve the requested channel profile, defaulting to config.default_channel."""
     profiles = config.channels or {}
     selected = name or config.default_channel
-    try:
+    if selected in profiles:
         return profiles[selected]
-    except KeyError:
+
+    def normalize(value: str) -> str:
+        return re.sub(r"[\s-]+", "_", value.strip().casefold())
+
+    normalized_matches = [
+        profile for profile_name, profile in profiles.items()
+        if normalize(profile_name) == normalize(selected)
+    ]
+    if len(normalized_matches) == 1:
+        return normalized_matches[0]
+    if len(normalized_matches) > 1:
         raise AutoShortsError(
-            f"unknown channel profile {selected!r}; configured profiles: {', '.join(sorted(profiles))}"
-        ) from None
+            f"ambiguous channel profile {selected!r}; configured profiles: "
+            f"{', '.join(sorted(profiles))}"
+        )
+    raise AutoShortsError(
+        f"unknown channel profile {selected!r}; configured profiles: {', '.join(sorted(profiles))}"
+    )
 
 
 _STORY_BEATS = ("setup", "rising_tension", "turning_point", "resolution")
@@ -1234,7 +1248,6 @@ def _profile_fingerprint(profile: ChannelProfile, config: AutoShortsConfig,
         "story_style": profile.story_style,
         "character_style_anchor": profile.character_style_anchor,
         "gemini_model": profile.gemini_model,
-        "text_model": profile.text_model,
         "image_model": profile.image_model,
         "audio_model": profile.audio_model,
         "audio_voice": profile.audio_voice,

@@ -10,7 +10,7 @@ on:
         type: choice
         options:
           - new_channel
-          - Story board
+          - story_board
       topic:
         description: Optional story premise
         required: false

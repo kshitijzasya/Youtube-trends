@@ -54,7 +54,7 @@ auto_shorts:
         enabled: true
         bot_token_env: SLACK_BOT_TOKEN
         channel_id_env: SLACK_CHANNEL_ID
-    "Story board":
+    story_board:
       niche: "Original illustrated short-form stories"
       story_style: "Playful, cinematic 2D comic stories with concise narration"
       character_style_anchor: "Create an original character and keep its appearance consistent in every scene"

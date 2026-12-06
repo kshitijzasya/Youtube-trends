@@ -144,7 +144,6 @@ def test_loads_standalone_defaults_from_yaml(tmp_path):
     assert config.image_model == "gemini-3.5-flash-lite-image"
     assert config.output_path == Path("images/topic.png")
     assert config.pollinations_base_url == "https://gen.pollinations.ai"
-    assert config.pollinations_text_model == "openai"
     assert config.pollinations_image_model == "flux"
     assert config.max_images_per_run == 4
 
@@ -528,7 +527,6 @@ def test_loads_pollinations_defaults_and_channel_overrides(tmp_path):
     config_path.write_text(
         "pollinations:\n"
         "  base_url: https://gen.pollinations.ai\n"
-        "  text_model: openai\n"
         "  image_model: flux\n"
         "  audio_model: nova\n"
         "  max_images_per_run: 4\n"
@@ -538,7 +536,7 @@ def test_loads_pollinations_defaults_and_channel_overrides(tmp_path):
         "      niche: mystery\n"
         "      story_style: illustrated\n"
         "      character_style_anchor: red scarf\n"
-        "      text_model: openai/gpt-4o-mini\n"
+        "      gemini_model: gemini-3.8-flash\n"
         "      image_model: black-forest-labs/flux.1-schnell\n"
         "      audio_voice: alloy\n"
         "      audio_model: openai/tts-1-hd\n"
@@ -552,7 +550,7 @@ def test_loads_pollinations_defaults_and_channel_overrides(tmp_path):
 
     assert config.pollinations_audio_model == "openai/tts-1"
     assert config.pollinations_audio_voice == "nova"
-    assert profile.text_model == "openai/gpt-4o-mini"
+    assert profile.gemini_model == "gemini-3.8-flash"
     assert profile.image_model == "black-forest-labs/flux.1-schnell"
     assert profile.audio_voice == "alloy"
     assert profile.audio_model == "openai/tts-1-hd"
@@ -1073,13 +1071,30 @@ def test_config_enables_slack_upload_for_default_channel():
     }
 
 
-def test_story_board_action_channel_profile_is_configured_and_isolated():
+def test_story_board_channel_profile_is_configured_and_isolated():
     config = load_config(Path(__file__).parents[1] / "config.yaml")
-    profile = select_channel(config, "Story board")
+    profile = select_channel(config, "story_board")
 
-    assert profile.name == "Story board"
+    assert profile.name == "story_board"
     assert profile.output_dir == Path("output/shorts_runs/story_board")
     assert profile.output_dir != config.channels["new_channel"].output_dir
+
+
+def test_select_channel_normalizes_legacy_spacing_case_and_hyphens():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+
+    assert select_channel(config, "Story board").name == "story_board"
+    assert select_channel(config, "STORY-BOARD").name == "story_board"
+
+
+def test_unknown_channel_error_lists_configured_profiles():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+
+    with pytest.raises(AutoShortsError) as error:
+        select_channel(config, "nonexistent")
+
+    assert "story_board" in str(error.value)
+    assert "new_channel" in str(error.value)
 
 
 def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
