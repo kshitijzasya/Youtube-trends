@@ -1073,6 +1073,15 @@ def test_config_enables_slack_upload_for_default_channel():
     }
 
 
+def test_story_board_action_channel_profile_is_configured_and_isolated():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profile = select_channel(config, "Story board")
+
+    assert profile.name == "Story board"
+    assert profile.output_dir == Path("output/shorts_runs/story_board")
+    assert profile.output_dir != config.channels["new_channel"].output_dir
+
+
 def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
     tmp_path, monkeypatch
 ):

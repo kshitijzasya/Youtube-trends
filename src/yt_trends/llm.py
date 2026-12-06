@@ -8,6 +8,8 @@ import time
 from typing import Protocol, Sequence
 
 import requests
+from google import genai
+from google.genai import types
 
 from .config import LlmConfig, Secrets
 
@@ -49,9 +51,27 @@ def parse_json_object(text: str) -> dict:
 def _retry_wait(resp, default: int) -> int:
     """Seconds to wait: the server's Retry-After when given (capped), otherwise the default."""
     try:
-        return min(int(resp.headers.get("Retry-After", default)), MAX_RETRY_AFTER)
+        headers = getattr(resp, "headers", None)
+        if headers is None:
+            headers = getattr(getattr(resp, "response", None), "headers", {})
+        return min(int(headers.get("Retry-After", default)), MAX_RETRY_AFTER)
     except (AttributeError, TypeError, ValueError):
         return default
+
+
+def _gemini_error_status(exc: Exception) -> int | None:
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_network_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, (requests.RequestException, TimeoutError, ConnectionError))
+        or type(exc).__module__.startswith("httpx")
+    )
 
 
 def _post(session: requests.Session, url: str, provider: str, **kwargs) -> dict:
@@ -81,26 +101,59 @@ def _post(session: requests.Session, url: str, provider: str, **kwargs) -> dict:
 class GeminiClient:
     """Google Gemini via AI Studio API key (free tier)."""
 
-    def __init__(self, api_key: str, model: str, temperature: float, session: requests.Session) -> None:
-        self._key, self._model, self._temperature, self._session = api_key, model, temperature, session
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        temperature: float,
+        session: requests.Session | None = None,
+        *,
+        sdk_client=None,
+    ) -> None:
+        if sdk_client is None:
+            if not api_key:
+                raise LlmError("GEMINI_API_KEY is not set")
+            sdk_client = genai.Client(api_key=api_key)
+        self._model = model
+        self._temperature = temperature
+        self._client = sdk_client
         self.name = f"gemini:{model}"
 
     def complete_json(self, prompt: str) -> dict:
-        """Call generateContent in JSON mode."""
-        data = _post(
-            self._session, GEMINI_URL.format(model=self._model), self.name,
-            headers={"x-goog-api-key": self._key},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json",
-                                     "temperature": self._temperature},
-            },
-        )
-        try:
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError, TypeError):
-            raise LlmError(f"gemini: unexpected response shape {str(data)[:200]}") from None
-        return parse_json_object(text)
+        """Call the GenAI SDK in JSON mode with transient-error backoff."""
+        for attempt in range(1, len(RETRY_DELAYS) + 2):
+            try:
+                response = self._client.models.generate_content(
+                    model=self._model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=self._temperature,
+                    ),
+                )
+                text = response.text
+                if not isinstance(text, str) or not text.strip():
+                    raise LlmError(f"{self.name}: model returned no text")
+                return parse_json_object(text)
+            except LlmError:
+                raise
+            except Exception as exc:
+                status = _gemini_error_status(exc)
+                retryable = status in RETRY_STATUSES or _is_network_error(exc)
+                if not retryable or attempt == len(RETRY_DELAYS) + 1:
+                    error = f"HTTP {status}" if status is not None else type(exc).__name__
+                    suffix = f" (after {attempt} attempts)" if attempt > 1 else ""
+                    raise LlmError(f"{self.name}: request failed ({error}){suffix}") from None
+                wait = _retry_wait(exc, RETRY_DELAYS[attempt - 1])
+                log.info(
+                    "%s request failed; retrying in %ss (attempt %d/%d)",
+                    self.name,
+                    wait,
+                    attempt + 1,
+                    len(RETRY_DELAYS) + 1,
+                )
+                _sleep(wait)
+        raise AssertionError("unreachable")
 
 
 class GroqClient:
@@ -152,11 +205,39 @@ class FallbackLlm:
         raise LlmError(("all LLM providers failed: " + " | ".join(errors)) if errors else "no LLM configured")
 
 
+def build_gemini_llm(
+    api_key: str,
+    models: Sequence[str],
+    temperature: float = 0.4,
+    *,
+    sdk_client=None,
+) -> FallbackLlm:
+    """Create a Gemini-only JSON client chain sharing one google-genai client."""
+    model_names = list(dict.fromkeys(model for model in models if model))
+    if not model_names:
+        raise LlmError("no Gemini model configured")
+    if sdk_client is None:
+        if not api_key:
+            raise LlmError("GEMINI_API_KEY is not set")
+        sdk_client = genai.Client(api_key=api_key)
+    return FallbackLlm([
+        GeminiClient(
+            api_key,
+            model,
+            temperature,
+            sdk_client=sdk_client,
+        )
+        for model in model_names
+    ])
+
+
 def build_llm(config: LlmConfig, secrets: Secrets, session: requests.Session) -> FallbackLlm | None:
     """Create the provider chain from config + available keys; None if no key is set."""
     def gemini() -> list[JsonLlm]:
-        models = dict.fromkeys((config.gemini_model, *config.gemini_fallback_models))
-        return [GeminiClient(secrets.gemini_api_key, m, config.temperature, session) for m in models]
+        models = (config.gemini_model, *config.gemini_fallback_models)
+        return build_gemini_llm(
+            secrets.gemini_api_key, models, config.temperature
+        ).clients
 
     def groq() -> list[JsonLlm]:
         return [GroqClient(secrets.groq_api_key, config.groq_model, config.temperature, session)]

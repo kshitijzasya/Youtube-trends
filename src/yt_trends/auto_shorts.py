@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import slack
+from .llm import FallbackLlm, LlmError, build_gemini_llm
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 log = logging.getLogger(__name__)
@@ -49,7 +50,7 @@ class ChannelProfile:
     story_style: str
     character_style_anchor: str
     output_dir: Path
-    text_model: str = "openai"
+    gemini_model: str = "gemini-4-hydrogen"
     image_model: str = "flux"
     audio_voice: str = "nova"
     audio_model: str = "openai/tts-1"
@@ -69,7 +70,10 @@ class AutoShortsConfig:
     max_workers: int = 4
     output_dir: Path = Path("output/shorts_runs")
     niche: str = "original short-form stories"
-    topic_model: str = "gemini-3.5-flash-lite"
+    gemini_api_key_env: str = "GEMINI_API_KEY"
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_fallback_models: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+    topic_model: str = "gemini-4-hydrogen"
     image_model: str = "gemini-3.5-flash-lite-image"
     slack_webhook_env: str = "SLACK_WEBHOOK_URL"
     image_count: int = 3
@@ -85,7 +89,6 @@ class AutoShortsConfig:
     fps: int = 30
     pollinations_base_url: str = "https://gen.pollinations.ai"
     pollinations_api_key_env: str = "POLLINATIONS_API_KEY"
-    pollinations_text_model: str = "openai"
     pollinations_image_model: str = "flux"
     pollinations_audio_model: str = "openai/tts-1"
     pollinations_audio_voice: str = "nova"
@@ -299,7 +302,7 @@ def load_config(path: str | Path) -> AutoShortsConfig:
     if not isinstance(pollinations, dict):
         raise AutoShortsError("pollinations config must be a mapping")
     allowed_pollinations_keys = {
-        "base_url", "text_model", "image_model", "audio_model", "audio_voice",
+        "base_url", "image_model", "audio_model", "audio_voice",
         "max_images_per_run", "api_key_env", "request_timeout",
     }
     unknown_pollinations_keys = set(pollinations) - allowed_pollinations_keys
@@ -307,7 +310,7 @@ def load_config(path: str | Path) -> AutoShortsConfig:
         raise AutoShortsError(
             f"unknown pollinations config key(s): {sorted(unknown_pollinations_keys)}"
         )
-    for key in ("base_url", "text_model", "image_model", "audio_model", "audio_voice", "api_key_env"):
+    for key in ("base_url", "image_model", "audio_model", "audio_voice", "api_key_env"):
         if key in pollinations and (
             not isinstance(pollinations[key], str) or not pollinations[key].strip()
         ):
@@ -315,7 +318,6 @@ def load_config(path: str | Path) -> AutoShortsConfig:
     base_url = pollinations.get("base_url", "https://gen.pollinations.ai").rstrip("/")
     if not base_url.startswith(("https://", "http://")):
         raise AutoShortsError("pollinations.base_url must use http:// or https://")
-    text_model = pollinations.get("text_model", "openai")
     image_model = pollinations.get("image_model", "flux")
     audio_model = pollinations.get("audio_model", "openai/tts-1")
     audio_voice = pollinations.get("audio_voice", "nova")
@@ -344,15 +346,29 @@ def load_config(path: str | Path) -> AutoShortsConfig:
         "slack_webhook_env", "image_count", "default_channel", "channels",
         "elevenlabs_api_key_env", "elevenlabs_model", "ffmpeg_binary", "ffprobe_binary",
         "video_width", "video_height", "fps", "story_style", "character_style_anchor",
-        "elevenlabs_voice_id",
+        "elevenlabs_voice_id", "gemini_api_key_env", "gemini_model",
+        "gemini_fallback_models",
     }
     unknown = set(values) - allowed
     if unknown:
         raise AutoShortsError(f"unknown auto_shorts config key(s): {sorted(unknown)}")
-    for key in ("niche", "topic_model", "image_model", "cron", "schedule_cron",
-                "timezone", "slack_webhook_env"):
+    for key in (
+        "niche", "topic_model", "image_model", "cron", "schedule_cron",
+        "timezone", "slack_webhook_env", "gemini_api_key_env", "gemini_model",
+    ):
         if key in values and (not isinstance(values[key], str) or not values[key].strip()):
             raise AutoShortsError(f"auto_shorts.{key} must be a non-empty string")
+    gemini_model = values.get("gemini_model", values.get("topic_model", "gemini-4-hydrogen"))
+    fallback_models_raw = values.get(
+        "gemini_fallback_models", ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    )
+    if (
+        not isinstance(fallback_models_raw, (list, tuple))
+        or any(not isinstance(model, str) or not model.strip() for model in fallback_models_raw)
+    ):
+        raise AutoShortsError("auto_shorts.gemini_fallback_models must be a list of model names")
+    gemini_fallback_models = tuple(dict.fromkeys(model.strip() for model in fallback_models_raw))
+    gemini_api_key_env = values.get("gemini_api_key_env", "GEMINI_API_KEY")
     cron = values.get("cron", values.get("schedule_cron", "0 4 * * *"))
     if len(cron.split()) != 5:
         raise AutoShortsError("auto_shorts.cron must be a five-field cron expression")
@@ -389,7 +405,7 @@ def load_config(path: str | Path) -> AutoShortsConfig:
                 "elevenlabs_voice_id": values.get(
                     "elevenlabs_voice_id", "configure-an-elevenlabs-voice-id"
                 ),
-                "text_model": text_model,
+                "gemini_model": gemini_model,
                 "image_model": image_model,
                 "audio_voice": audio_voice,
                 "audio_model": audio_model,
@@ -411,7 +427,7 @@ def load_config(path: str | Path) -> AutoShortsConfig:
         allowed_profile_keys = {
             "niche", "story_style", "character_style_anchor", "elevenlabs_voice_id",
             "output_dir", "notifications", "upload", "text_model", "image_model",
-            "audio_voice", "audio_model", "max_images_per_run",
+            "audio_voice", "audio_model", "max_images_per_run", "gemini_model",
         }
         unknown_profile_keys = set(profile_raw) - allowed_profile_keys
         if unknown_profile_keys:
@@ -419,14 +435,15 @@ def load_config(path: str | Path) -> AutoShortsConfig:
                 f"auto_shorts.channels.{name}: unknown key(s) {sorted(unknown_profile_keys)}"
             )
         default_fields = {
-            "text_model": text_model,
+            "gemini_model": gemini_model,
+            "text_model": gemini_model,
             "image_model": image_model,
             "audio_voice": audio_voice,
             "audio_model": audio_model,
         }
         for field_name in (
             "niche", "story_style", "character_style_anchor", "output_dir",
-            "text_model", "image_model", "audio_voice", "audio_model",
+            "gemini_model", "text_model", "image_model", "audio_voice", "audio_model",
         ):
             field_value = profile_raw.get(field_name, default_fields.get(field_name))
             if not isinstance(field_value, str) or not field_value.strip():
@@ -492,7 +509,9 @@ def load_config(path: str | Path) -> AutoShortsConfig:
             story_style=profile_raw["story_style"].strip(),
             character_style_anchor=profile_raw["character_style_anchor"].strip(),
             output_dir=Path(profile_raw["output_dir"]),
-            text_model=profile_raw.get("text_model", text_model).strip(),
+            gemini_model=profile_raw.get(
+                "gemini_model", profile_raw.get("text_model", gemini_model)
+            ).strip(),
             image_model=profile_raw.get("image_model", image_model).strip(),
             audio_voice=profile_audio_voice,
             audio_model=profile_audio_model,
@@ -534,7 +553,10 @@ def load_config(path: str | Path) -> AutoShortsConfig:
         max_workers=max_workers,
         output_dir=Path(output_dir),
         niche=profiles[default_channel].niche,
-        topic_model=values.get("topic_model", "gemini-3.5-flash-lite"),
+        gemini_api_key_env=gemini_api_key_env,
+        gemini_model=gemini_model,
+        gemini_fallback_models=gemini_fallback_models,
+        topic_model=values.get("topic_model", gemini_model),
         image_model=values.get("image_model", "gemini-3.5-flash-lite-image"),
         slack_webhook_env=values.get("slack_webhook_env", "SLACK_WEBHOOK_URL"),
         image_count=image_count,
@@ -550,7 +572,6 @@ def load_config(path: str | Path) -> AutoShortsConfig:
         fps=fps,
         pollinations_base_url=base_url,
         pollinations_api_key_env=pollinations_api_key_env,
-        pollinations_text_model=text_model,
         pollinations_image_model=image_model,
         pollinations_audio_model=audio_model,
         pollinations_audio_voice=audio_voice,
@@ -569,7 +590,7 @@ def _post_gemini(session: requests.Session, api_key: str, model: str, payload: d
 
 
 class PollinationsClient:
-    """Small HTTP adapter for Pollinations text, image, and audio endpoints."""
+    """Pollinations adapter restricted to image and voiceover media endpoints."""
 
     def __init__(self, base_url: str, api_key: str, session: requests.Session,
                  timeout: int = 120) -> None:
@@ -581,44 +602,6 @@ class PollinationsClient:
     @property
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"}
-
-    def generate_text(self, prompt: str, model: str) -> str:
-        try:
-            response = self.session.post(
-                f"{self.base_url}/v1/chat/completions",
-                headers={**self.headers, "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                "You write original short-form stories. Follow the user's channel "
-                                "profile and return only valid JSON matching the requested schema."
-                            ),
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.8,
-                },
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            raise AutoShortsError(f"Pollinations story request failed: {type(exc).__name__}") from exc
-        if response.status_code != 200:
-            raise AutoShortsError(f"Pollinations story request failed (HTTP {response.status_code})")
-        try:
-            content = response.json()["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise AutoShortsError("Pollinations returned an unexpected story response") from None
-        if isinstance(content, list):
-            content = "".join(
-                item.get("text", "") for item in content if isinstance(item, dict)
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise AutoShortsError("Pollinations returned an empty story")
-        return content
 
     def generate_image(self, prompt: str, model: str, width: int, height: int,
                        seed: int) -> bytes:
@@ -695,33 +678,19 @@ class PollinationsImageGenerator:
         return output_path
 
 
-def generate_topic(api_key: str, model: str, niche: str,
-                   session: requests.Session) -> GeneratedTopic:
-    """Ask Gemini for one focused topic and one concise, safe editorial image prompt."""
+def generate_topic(client: FallbackLlm, niche: str) -> GeneratedTopic:
+    """Ask Gemini for one story idea and a concise visual concept."""
     prompt = (
-        f"Choose exactly one compelling original topic for a YouTube channel in this niche: {niche}. "
-        "Avoid inventing factual or breaking-news claims. Return JSON with exactly two string "
-        "fields: topic and image_prompt. The image_prompt must be concise, visually specific, "
-        "and suitable for an illustrative thumbnail."
+        f"Choose exactly one original short-video story idea for this channel niche: {niche}. "
+        "Return a JSON object with two string fields: topic and image_prompt. Make the topic "
+        "specific and story-friendly; image_prompt should describe a visual concept only, with "
+        "no text, watermarks, or speech bubbles."
     )
     try:
-        response = _post_gemini(session, api_key, model, {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6},
-        })
-    except requests.RequestException as exc:
-        raise AutoShortsError(f"Gemini topic request failed: {type(exc).__name__}") from exc
-    if response.status_code != 200:
-        print(f"Gemini topic request failed (HTTP {response.status_code}): {response.text[:200]}", file=sys.stderr)
-        raise AutoShortsError(f"Gemini topic request failed (HTTP {response.status_code})")
-    try:
-        data = response.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip())
-        result = json.loads(text)
-        topic, image_prompt = result["topic"], result["image_prompt"]
-    except (ValueError, KeyError, IndexError, TypeError):
-        raise AutoShortsError("Gemini returned an invalid topic response; expected topic and image_prompt") from None
+        result = client.complete_json(prompt)
+    except LlmError as exc:
+        raise AutoShortsError(f"Gemini topic generation failed: {exc}") from exc
+    topic, image_prompt = result.get("topic"), result.get("image_prompt")
     if not isinstance(topic, str) or not topic.strip():
         raise AutoShortsError("Gemini returned an empty topic")
     if not isinstance(image_prompt, str) or not image_prompt.strip():
@@ -745,7 +714,7 @@ _STORY_BEATS = ("setup", "rising_tension", "turning_point", "resolution")
 
 
 def parse_story_script(text: str, word_range: tuple[int, int] | None = None) -> StoryScript:
-    """Validate a Pollinations story response and ensure every story-arc beat is present."""
+    """Validate a Gemini story response and ensure every story-arc beat is present."""
     cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip())
     try:
         data = json.loads(cleaned)
@@ -771,7 +740,7 @@ def parse_story_script(text: str, word_range: tuple[int, int] | None = None) -> 
         scenes = tuple(scenes_list)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise AutoShortsError(
-            "Pollinations returned an invalid story; expected title and structured scenes"
+            "Gemini returned an invalid story; expected title and structured scenes"
         ) from None
     if not 4 <= len(scenes) <= 12:
         raise AutoShortsError("story must contain between 4 and 12 scenes")
@@ -805,11 +774,13 @@ def _word_range_for_duration(max_seconds: int) -> tuple[int, int]:
     return (max(8, round(max_seconds * 2.25)), max(12, round(max_seconds * 2.75)))
 
 
-def generate_story(client: PollinationsClient, profile: ChannelProfile,
+def generate_story(client: FallbackLlm, profile: ChannelProfile,
                    topic: str | None = None,
-                   max_seconds: int | None = None) -> StoryScript:
-    """Generate an original story arc through the configured Pollinations text model."""
-    topic_request = f"\nTopic or premise supplied by the user: {topic}" if topic else ""
+                   max_seconds: int | None = None,
+                   idea_prompt: str | None = None) -> StoryScript:
+    """Generate and validate the story arc through the shared Gemini JSON client."""
+    topic_request = f"\nSelected story topic: {topic}" if topic else ""
+    idea_request = f"\nGemini-generated visual idea: {idea_prompt}" if idea_prompt else ""
     timing_request = ""
     word_range = None
     if max_seconds:
@@ -833,6 +804,7 @@ Story style:
 Character / visual continuity anchor (repeat its relevant details in every scene_prompt):
 {profile.character_style_anchor}
 {topic_request}
+{idea_request}
 {timing_request}
 {comic_request}
 
@@ -849,11 +821,15 @@ Return JSON only, in this shape:
 
 Write exactly four scenes, one per beat in the order shown. Keep overlay_text concise (ideally
 under eight words). Make every scene_prompt specific to its beat, but repeat the character anchor
-and art direction verbatim so the main character looks consistent in each image. Do not write factual
+and art direction verbatim so the main character looks consistent in each image. Scene prompts
+must describe visuals only: no text, no watermarks, and no speech bubbles. Do not write factual
 claims about real people or current events unless supported by the supplied topic.
 """.strip()
-    text = client.generate_text(prompt, profile.text_model)
-    return parse_story_script(text, word_range=word_range)
+    try:
+        data = client.complete_json(prompt)
+    except LlmError as exc:
+        raise AutoShortsError(f"Gemini story generation failed: {exc}") from exc
+    return parse_story_script(json.dumps(data), word_range=word_range)
 
 
 class VoiceoverGenerator(Protocol):
@@ -1196,10 +1172,13 @@ def _run_cached_media_command(command: list[str], output_path: Path,
 
 
 def _story_payload(story: StoryScript, requested_topic: str | None = None,
-                   max_seconds: int | None = None) -> dict[str, Any]:
+                   max_seconds: int | None = None, selected_topic: str | None = None,
+                   idea_prompt: str | None = None) -> dict[str, Any]:
     return {
         "title": story.title,
         "requested_topic": requested_topic,
+        "selected_topic": selected_topic,
+        "idea_prompt": idea_prompt,
         "max_seconds": max_seconds,
         "scenes": [
             {
@@ -1218,6 +1197,21 @@ def _read_cached_story(path: Path, word_range: tuple[int, int] | None = None) ->
         return parse_story_script(path.read_text(encoding="utf-8"), word_range=word_range)
     except OSError as exc:
         raise AutoShortsError(f"cannot read cached story {path}: {exc}") from exc
+
+
+def _read_cached_idea(path: Path) -> tuple[str | None, str | None]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AutoShortsError(f"cannot read cached story metadata {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise AutoShortsError(f"invalid cached story metadata: {path}")
+    selected_topic = payload.get("selected_topic") or payload.get("requested_topic")
+    idea_prompt = payload.get("idea_prompt")
+    return (
+        selected_topic.strip() if isinstance(selected_topic, str) and selected_topic.strip() else None,
+        idea_prompt.strip() if isinstance(idea_prompt, str) and idea_prompt.strip() else None,
+    )
 
 
 def _write_json(path: Path, data: Mapping[str, Any]) -> None:
@@ -1239,12 +1233,14 @@ def _profile_fingerprint(profile: ChannelProfile, config: AutoShortsConfig,
         "niche": profile.niche,
         "story_style": profile.story_style,
         "character_style_anchor": profile.character_style_anchor,
+        "gemini_model": profile.gemini_model,
         "text_model": profile.text_model,
         "image_model": profile.image_model,
         "audio_model": profile.audio_model,
         "audio_voice": profile.audio_voice,
         "max_images_per_run": profile.max_images_per_run,
         "base_url": config.pollinations_base_url,
+        "gemini_fallback_models": config.gemini_fallback_models,
         "width": config.video_width,
         "height": config.video_height,
         "fps": config.fps,
@@ -1453,6 +1449,7 @@ def run_story(
     image_generator: ImageGenerator | None = None,
     voiceover_generator: VoiceoverGenerator | None = None,
     notifier: SlackNotifier | None = None,
+    gemini_sdk_client=None,
     force: bool = False,
     topic: str | None = None,
     dry_run: bool = False,
@@ -1473,24 +1470,26 @@ def run_story(
         topic = topic.strip() or None
     if dry_run:
         print(
-            f"Dry run: channel={profile.name}, text_model={profile.text_model}, "
+            f"Dry run: channel={profile.name}, gemini_model={profile.gemini_model}, "
             f"image_model={profile.image_model}, audio_model={profile.audio_model}, "
             f"audio_voice={profile.audio_voice}, max_seconds={max_seconds}, "
             f"output_dir={profile.output_dir}"
         )
         return None
 
+    session = session or requests.Session()
+    provider = None
     if not script_only:
         check_media_tools(config.ffmpeg_binary, config.ffprobe_binary)
-
-    api_key = os.environ.get(config.pollinations_api_key_env, "").strip()
-    if not api_key:
-        raise AutoShortsError(f"{config.pollinations_api_key_env} is not set")
-
-    session = session or requests.Session()
-    provider = PollinationsClient(
-        config.pollinations_base_url, api_key, session, timeout=config.request_timeout
-    )
+        pollinations_api_key = os.environ.get(config.pollinations_api_key_env, "").strip()
+        if not pollinations_api_key:
+            raise AutoShortsError(f"{config.pollinations_api_key_env} is not set")
+        provider = PollinationsClient(
+            config.pollinations_base_url,
+            pollinations_api_key,
+            session,
+            timeout=config.request_timeout,
+        )
     fingerprint = _profile_fingerprint(profile, config, max_seconds)
     run_metadata_path: Path
     cached_run = None if force else (
@@ -1505,10 +1504,13 @@ def run_story(
         run_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         run_dir = profile.output_dir / "runs" / f"{run_stamp}-{run_id[:8]}"
     run_metadata_path = run_dir / "run.json"
+    metadata = {}
     if run_metadata_path.exists():
         try:
             metadata = json.loads(run_metadata_path.read_text(encoding="utf-8"))
             timestamp = metadata["timestamp"]
+            if not isinstance(metadata, dict):
+                raise ValueError
         except (OSError, ValueError, KeyError, TypeError):
             raise AutoShortsError(f"invalid run metadata cache: {run_metadata_path}") from None
     else:
@@ -1523,13 +1525,6 @@ def run_story(
         })
 
     script_path = run_dir / "script.json"
-    if script_path.is_file() and not force:
-        story = _read_cached_story(
-            script_path, word_range=_word_range_for_duration(max_seconds) if max_seconds else None
-        )
-    else:
-        story = generate_story(provider, profile, topic, max_seconds)
-        _write_json(script_path, _story_payload(story, topic, max_seconds))
     manifest_path = run_dir / "manifest.json"
     completed_manifest = None
     if not force and manifest_path.is_file():
@@ -1557,8 +1552,70 @@ def run_story(
         if upload_enabled and bot_token and slack_channel_id else None
     )
 
+    script_cached = script_path.is_file() and not force
+    selected_topic = topic or metadata.get("selected_topic")
+    idea_prompt = metadata.get("idea_prompt")
+    topic_notification_sent = False
+
+    def notify_selected_topic() -> None:
+        nonlocal topic_notification_sent
+        if topic_notification_sent or not notifier or not config.notify_topic_first or not selected_topic:
+            return
+        try:
+            notifier.send(
+                f":movie_camera: Story selected for *{slack.esc(profile.name)}*\n"
+                f"*Run:* `{slack.esc(run_id)}`\n*Time:* {slack.esc(timestamp)}\n"
+                f"*Topic:* {slack.esc(selected_topic)}"
+            )
+        except Exception as exc:
+            warnings.append(f"Slack topic notification failed: {exc}")
+        topic_notification_sent = True
+
+    if script_path.is_file() and not force:
+        story = _read_cached_story(
+            script_path, word_range=_word_range_for_duration(max_seconds) if max_seconds else None
+        )
+        cached_topic, cached_idea = _read_cached_idea(script_path)
+        selected_topic = topic or cached_topic or selected_topic or story.title
+        idea_prompt = cached_idea or idea_prompt
+    else:
+        if not topic:
+            _store_active_run(profile, run_id, run_dir)
+        gemini_api_key = os.environ.get(config.gemini_api_key_env, "").strip()
+        if not gemini_api_key and gemini_sdk_client is None:
+            raise AutoShortsError(f"{config.gemini_api_key_env} is not set")
+        try:
+            text_client = build_gemini_llm(
+                gemini_api_key,
+                (profile.gemini_model, *config.gemini_fallback_models),
+                temperature=0.6,
+                sdk_client=gemini_sdk_client,
+            )
+        except LlmError as exc:
+            raise AutoShortsError(f"cannot initialize Gemini text client: {exc}") from exc
+        if not selected_topic:
+            generated_topic = generate_topic(text_client, profile.niche)
+            selected_topic = generated_topic.topic
+            idea_prompt = generated_topic.image_prompt
+        notify_selected_topic()
+        metadata["selected_topic"] = selected_topic
+        metadata["idea_prompt"] = idea_prompt
+        _write_json(run_metadata_path, metadata)
+        story = generate_story(
+            text_client,
+            profile,
+            selected_topic,
+            max_seconds,
+            idea_prompt=idea_prompt,
+        )
+        _write_json(
+            script_path,
+            _story_payload(story, topic, max_seconds, selected_topic, idea_prompt),
+        )
+
     if (
         not force
+        and script_cached
         and isinstance(completed_manifest, dict)
         and completed_manifest.get("status") == "completed"
         and final_video.is_file()
@@ -1617,15 +1674,7 @@ def run_story(
             tuple(cached_warnings if upload_enabled else completed_manifest.get("warnings", [])),
         )
 
-    if notifier and config.notify_topic_first:
-        try:
-            notifier.send(
-                f":movie_camera: Story selected for *{slack.esc(profile.name)}*\n"
-                f"*Run:* `{slack.esc(run_id)}`\n*Time:* {slack.esc(timestamp)}\n"
-                f"*Topic:* {slack.esc(story.title)}"
-            )
-        except Exception as exc:
-            warnings.append(f"Slack topic notification failed: {exc}")
+    notify_selected_topic()
 
     if not topic:
         _store_active_run(profile, run_id, run_dir)
@@ -1774,20 +1823,27 @@ def run(config: AutoShortsConfig, session: requests.Session | None = None,
         image_generator: ImageGenerator | None = None,
         notifier: SlackNotifier | None = None,
         continuation: ContinuationStage | None = None,
-        force: bool = False) -> AutoShortsResult | None:
+        force: bool = False,
+        gemini_sdk_client=None) -> AutoShortsResult | None:
     """Select and notify a topic, generate images concurrently, then continue downstream."""
     if not config.enabled and not force:
         log.info("auto_shorts is disabled in config.yaml; exiting without calling media APIs")
         return None
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_key = os.environ.get(config.gemini_api_key_env, "").strip()
     if not api_key:
-        raise AutoShortsError("GEMINI_API_KEY is not set")
+        raise AutoShortsError(f"{config.gemini_api_key_env} is not set")
     session = session or requests.Session()
     webhook_url = os.environ.get(config.slack_webhook_env, "").strip()
     if notifier is None and not webhook_url:
         raise AutoShortsError(f"{config.slack_webhook_env} is not set")
 
-    topic = generate_topic(api_key, config.topic_model, config.niche, session)
+    text_client = build_gemini_llm(
+        api_key,
+        (config.gemini_model, *config.gemini_fallback_models),
+        temperature=0.6,
+        sdk_client=gemini_sdk_client,
+    )
+    topic = generate_topic(text_client, config.niche)
     run_id = uuid4().hex
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     print(f"Run ID: {run_id}")

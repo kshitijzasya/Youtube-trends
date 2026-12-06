@@ -8,7 +8,10 @@ on:
         description: Channel profile from auto_shorts.channels
         required: false
         default: new_channel
-        type: string
+        type: choice
+        options:
+          - new_channel
+          - Story board
       topic:
         description: Optional story premise
         required: false
@@ -77,6 +80,7 @@ jobs:
 
       - name: Generate story short
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

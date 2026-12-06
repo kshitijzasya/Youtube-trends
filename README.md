@@ -195,9 +195,10 @@ or depend on `auto_shorts.py`.
 
 ## Standalone auto_shorts story-video generator
 
-`auto_shorts.py` is independent of the daily trends pipeline. It selects a channel profile, asks
-Pollinations to write a four-beat story, generates scene images and narration audio, adds readable
-text with Pillow, then assembles a vertical MP4 with FFmpeg. Set `POLLINATIONS_API_KEY` (and
+`auto_shorts.py` is independent of the daily trends pipeline. It selects a channel profile, uses
+the shared Google GenAI text client for topic/idea and four-beat story generation, and uses
+Pollinations only for scene images and narration audio. Pillow draws the captions and FFmpeg
+assembles a vertical MP4. Set `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` (and
 `SLACK_WEBHOOK_URL` if profile notifications are enabled). To upload the completed MP4, configure
 `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` for the same Slack channel. The bot needs the `files:write`
 scope and must be a member of that channel. Run:
@@ -211,8 +212,10 @@ python auto_shorts.py --config config.yaml --channel new_channel --dry-run
 ```
 
 Pollinations defaults live in the top-level `pollinations` section; channel-specific niche, style,
-character anchor, model overrides, voice, image limit, and output directory live under
-`auto_shorts.channels`. Each channel has a separate cache root and run directory. Re-running with
+character anchor, Gemini model override, Pollinations image/audio models, voice, image limit, and output directory live under
+`auto_shorts.channels`. The included `new_channel` and `Story board` profiles use separate output
+directories; edit or add profiles there before selecting them in either workflow. Each channel has a
+separate cache root and run directory. Re-running with
 the same `--topic` resumes its stable cache; runs without a topic resume that channel's latest
 incomplete run. `--script-only` saves a script without making image/audio/video calls, while
 `--dry-run` prints the selected settings without making any API call. `--force` bypasses caches and
@@ -223,12 +226,17 @@ When `auto_shorts.channels.<name>.upload.enabled` is true, the video is shared t
 assembly. Webhook notifications report generation failures and upload errors. Incoming webhooks
 cannot upload files, so file sharing uses Slack's external file upload API and requires the bot token
 and channel ID; keep these values in `.env` locally and repository secrets in GitHub Actions.
+The auto-shorts workflows also require the `GEMINI_API_KEY` repository secret; the configured
+`gemini-4-hydrogen` model is tried first, followed by the configured Gemini fallbacks.
 
 The configured cron/timezone values are metadata for an external scheduler. An OS crontab can invoke
 `python auto_shorts.py --config config.yaml --channel new_channel`; GitHub Actions schedule triggers
-are UTC, so convert the configured local time. The standalone Actions workflow currently remains
-manual-only and is not called by the daily trends workflow. Pollinations image failures use local
-Pillow graphic cards; failed text/audio requests leave completed files cached so a retry can resume.
+are UTC, so convert the configured local time. The `auto-shorts.yml` and
+`auto-shorts-sample.yml` GitHub workflows are manual-only and separate from the daily trends workflow.
+The sample workflow accepts a channel and optional topic, installs FFmpeg/ffprobe, and uploads the
+channel output directory—including the MP4—as a downloadable Actions artifact. Runs are serialized
+per channel to prevent cache/output collisions. Pollinations image failures use local Pillow graphic
+cards; failed text/audio requests leave completed files cached so a retry can resume.
 
 ## Project layout
 

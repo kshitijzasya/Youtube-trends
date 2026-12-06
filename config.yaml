@@ -15,7 +15,6 @@ llm:
 
 pollinations:
   base_url: "https://gen.pollinations.ai"
-  text_model: "openai"
   image_model: "flux"
   audio_model: "nova" # Voice shorthand; resolves to openai/tts-1 with the nova voice
   max_images_per_run: 4
@@ -29,6 +28,9 @@ auto_shorts:
   output_dir: output/shorts_runs
   default_channel: new_channel
   slack_webhook_env: SLACK_WEBHOOK_URL
+  gemini_api_key_env: GEMINI_API_KEY
+  gemini_model: gemini-4-hydrogen
+  gemini_fallback_models: [gemini-3.8-flash, gemini-3.5-flash-lite]
   ffmpeg_binary: ffmpeg
   ffprobe_binary: ffprobe
   video_width: 1080
@@ -40,12 +42,27 @@ auto_shorts:
       niche: "Describe the new channel's niche here"
       story_style: "Cinematic, concise, emotionally grounded original stories"
       character_style_anchor: "Define an original character's appearance and keep it consistent across every scene"
-      text_model: openai
       image_model: flux
       audio_voice: nova
       audio_model: openai/tts-1
       max_images_per_run: 4
       output_dir: output/shorts_runs/new_channel
+      notifications:
+        enabled: true
+        slack_webhook_env: SLACK_WEBHOOK_URL
+      upload:
+        enabled: true
+        bot_token_env: SLACK_BOT_TOKEN
+        channel_id_env: SLACK_CHANNEL_ID
+    "Story board":
+      niche: "Original illustrated short-form stories"
+      story_style: "Playful, cinematic 2D comic stories with concise narration"
+      character_style_anchor: "Create an original character and keep its appearance consistent in every scene"
+      image_model: flux
+      audio_voice: nova
+      audio_model: openai/tts-1
+      max_images_per_run: 4
+      output_dir: output/shorts_runs/story_board
       notifications:
         enabled: true
         slack_webhook_env: SLACK_WEBHOOK_URL
