@@ -243,14 +243,17 @@ Both accept a channel and default to `story_board`; the selected channel is pass
 workflows upload the selected channel's full `output/shorts_runs/<channel>/**` tree as an Actions
 artifact with `if: always()`, so generated MP4s, manifests, voiceover, images, and intermediate files
 are available even when generation fails. Artifacts are retained for 14 days.
+The standalone `story-shorts.yml` workflow is also manual-only, supports full runs or the 20-second
+sample mode, and uploads `output/shorts_runs/**` as an Actions artifact without setting up Google
+Drive.
 
-Google Drive upload is optional and disabled per channel by default. To enable it, set
-`auto_shorts.channels.<name>.google_drive.enabled: true`, then configure the environment variables
-named by `credentials_env` and `folder_id_env` (defaults: `GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON` and
-`GOOGLE_DRIVE_FOLDER_ID`). The credentials variable must contain the service-account JSON, and that
-service account must have edit access to the target folder. On successful video generation,
-`final_short.mp4` is uploaded into that channel's configured folder. Drive errors do not fail video
-generation; the upload status or warning is recorded in `manifest.json`.
+Google Drive upload uses OAuth refresh-token credentials and is optional: configure all four
+environment variables `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`, and
+`GDRIVE_FOLDER_ID` to enable it. The manual `story-shorts.yml` workflow passes the corresponding
+GitHub environment/repository secrets to the generator. When any value is missing, the upload is
+skipped with a warning and video generation still completes. Otherwise, each completed video is
+uploaded directly through the Google Drive API as
+`<channel>_<run_id>_final_short.mp4`; its status and file ID are recorded in `manifest.json`.
 
 Pollinations image failures use local Pillow graphic cards; failed text/audio requests leave
 completed files cached so a retry can resume.

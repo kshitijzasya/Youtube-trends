@@ -1,0 +1,124 @@
+name: story-shorts
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel profile from auto_shorts.channels
+        required: true
+        default: story_board
+        type: choice
+        options:
+          - story_board
+          - new_channel
+      topic:
+        description: Optional story premise; leave blank to generate one
+        required: false
+        default: ""
+        type: string
+      sample_20s:
+        description: Generate a 20-second sample instead of a full run
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: story-shorts-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: YTAI_KEY
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+
+          missing = [
+              name
+              for name in ("GEMINI_API_KEY", "POLLINATIONS_API_KEY")
+              if not os.environ.get(name, "").strip()
+          ]
+          if missing:
+              names = ", ".join(missing)
+              print(f"::error title=Missing required Actions secrets::{names}")
+              raise SystemExit(
+                  f"Required secrets are missing: {names}. Add them to the YTAI_KEY "
+                  "environment or repository Actions secrets."
+              )
+          PY
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install and verify FFmpeg and ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate story short
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          CHANNEL: ${{ inputs.channel }}
+          TOPIC: ${{ inputs.topic }}
+          SAMPLE_20S: ${{ inputs.sample_20s }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          channel = os.environ.get("CHANNEL", "").strip()
+          if not channel:
+              raise SystemExit("workflow input 'channel' must be provided")
+          args = [
+              sys.executable,
+              "auto_shorts.py",
+              "--config",
+              "config.yaml",
+              "--channel",
+              channel,
+          ]
+          topic = os.environ.get("TOPIC", "").strip()
+          if topic:
+              args.extend(["--topic", topic])
+          if os.environ.get("SAMPLE_20S", "").lower() == "true":
+              args.append("--sample-20s")
+          result = subprocess.run(args)
+          sys.exit(result.returncode)
+          PY
+
+      - name: Upload story outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-shorts-${{ inputs.channel }}-${{ github.run_number }}
+          path: output/shorts_runs/**
+          if-no-files-found: warn
+          retention-days: 14

@@ -1136,18 +1136,11 @@ def test_google_drive_upload_failure_is_non_blocking_and_recorded(
     tmp_path, monkeypatch, fake_gemini_sdk
 ):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
-    monkeypatch.setenv("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", '{"type":"service_account"}')
-    monkeypatch.setenv("GOOGLE_DRIVE_FOLDER_ID", "folder-123")
+    monkeypatch.setenv("GDRIVE_CLIENT_ID", "client-id")
+    monkeypatch.setenv("GDRIVE_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("GDRIVE_REFRESH_TOKEN", "refresh-token")
+    monkeypatch.setenv("GDRIVE_FOLDER_ID", "folder-123")
     config = profile_config(tmp_path, notify=False)
-    profile = replace(
-        config.channels["new_channel"],
-        google_drive={
-            "enabled": True,
-            "credentials_env": "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
-            "folder_id_env": "GOOGLE_DRIVE_FOLDER_ID",
-        },
-    )
-    config = replace(config, channels={"new_channel": profile})
 
     class Images:
         def generate(self, prompt, output_path):
@@ -1161,10 +1154,15 @@ def test_google_drive_upload_failure_is_non_blocking_and_recorded(
             return output_path
 
     class BrokenDriveUploader:
-        def upload(self, file_path, credentials_json, folder_id):
+        def upload(
+            self, file_path, client_id, client_secret, refresh_token, folder_id, filename
+        ):
             assert file_path.name == "final_short.mp4"
-            assert credentials_json == '{"type":"service_account"}'
+            assert client_id == "client-id"
+            assert client_secret == "client-secret"
+            assert refresh_token == "refresh-token"
             assert folder_id == "folder-123"
+            assert filename.endswith("_final_short.mp4")
             raise auto_shorts.GoogleDriveUploadError("temporary network failure")
 
     def finish_video(images, story, durations, voice, output, run_dir, config,
@@ -1191,43 +1189,93 @@ def test_google_drive_upload_failure_is_non_blocking_and_recorded(
     assert any("temporary network failure" in warning for warning in manifest["warnings"])
 
 
-def test_google_drive_uploader_sends_multipart_video_to_drive(tmp_path, monkeypatch):
+def test_google_drive_upload_skips_when_oauth_environment_is_incomplete(
+    tmp_path, monkeypatch, caplog
+):
+    for name in (
+        "GDRIVE_CLIENT_ID",
+        "GDRIVE_CLIENT_SECRET",
+        "GDRIVE_REFRESH_TOKEN",
+        "GDRIVE_FOLDER_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    warnings = []
+
+    record = auto_shorts._attempt_google_drive_upload(
+        tmp_path / "final_short.mp4", "story_board", "run-123", None, warnings
+    )
+
+    assert record["status"] == "skipped"
+    assert len(warnings) == 1
+    assert "GDRIVE_CLIENT_ID" in warnings[0]
+    assert "GDRIVE_FOLDER_ID" in warnings[0]
+    assert "Google Drive upload skipped" in caplog.text
+
+
+def test_google_drive_uploader_uses_oauth_and_drive_files_create(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=auto_shorts.__name__)
     video_path = tmp_path / "final_short.mp4"
     video_path.write_bytes(b"sample-video")
-    requests_made = []
+    monkeypatch.setenv("GDRIVE_CLIENT_ID", "client-id")
+    monkeypatch.setenv("GDRIVE_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("GDRIVE_REFRESH_TOKEN", "refresh-token")
+    monkeypatch.setenv("GDRIVE_FOLDER_ID", "folder-123")
+    api_calls = {}
 
-    class AuthorizedSession:
-        def __init__(self, credentials):
-            assert credentials == "parsed-credentials"
+    class FakeRequest:
+        def execute(self):
+            return {"id": "drive-file-123"}
 
-        def post(self, url, **kwargs):
-            body = b"".join(kwargs["data"])
-            requests_made.append((url, kwargs, body))
-            return Response(payload={"id": "drive-file-123"})
+    class FakeFiles:
+        def create(self, **kwargs):
+            api_calls["create"] = kwargs
+            return FakeRequest()
 
-        def close(self):
-            pass
+    class FakeDrive:
+        def files(self):
+            return FakeFiles()
 
-    monkeypatch.setattr(
-        auto_shorts.ServiceAccountCredentials,
-        "from_service_account_info",
-        lambda info, scopes: "parsed-credentials",
+    class FakeMediaFileUpload:
+        def __init__(self, filename, *, mimetype, resumable):
+            self.filename = filename
+            self.mimetype = mimetype
+            self.resumable = resumable
+
+    def fake_build(service, version, *, credentials, cache_discovery):
+        api_calls["build"] = (service, version, credentials, cache_discovery)
+        return FakeDrive()
+
+    monkeypatch.setattr(auto_shorts, "build", fake_build)
+    monkeypatch.setattr(auto_shorts, "MediaFileUpload", FakeMediaFileUpload)
+    warnings = []
+
+    record = auto_shorts._attempt_google_drive_upload(
+        video_path, "story_board", "run-123", None, warnings
     )
-    monkeypatch.setattr(auto_shorts, "AuthorizedSession", AuthorizedSession)
 
-    file_id = auto_shorts.GoogleDriveUploader().upload(
-        video_path, '{"type":"service_account"}', "folder-123"
-    )
-
-    url, request, body = requests_made[0]
-    assert file_id == "drive-file-123"
-    assert url.endswith("/upload/drive/v3/files")
-    assert request["params"] == {"uploadType": "multipart", "fields": "id"}
-    assert request["headers"]["Content-Length"] == str(len(body))
-    assert b'"name": "final_short.mp4"' in body
-    assert b'"parents": ["folder-123"]' in body
-    boundary = request["headers"]["Content-Type"].split("boundary=", 1)[1]
-    assert body.endswith(f"\r\n--{boundary}--\r\n".encode())
+    service, version, credentials, cache_discovery = api_calls["build"]
+    create_args = api_calls["create"]
+    media = create_args["media_body"]
+    assert record == {
+        "status": "uploaded",
+        "file_id": "drive-file-123",
+        "filename": "story_board_run-123_final_short.mp4",
+    }
+    assert (service, version, cache_discovery) == ("drive", "v3", False)
+    assert credentials.client_id == "client-id"
+    assert credentials.client_secret == "client-secret"
+    assert credentials.refresh_token == "refresh-token"
+    assert create_args["body"] == {
+        "name": "story_board_run-123_final_short.mp4",
+        "parents": ["folder-123"],
+    }
+    assert media.filename == str(video_path)
+    assert media.mimetype == "video/mp4"
+    assert media.resumable is True
+    assert create_args["fields"] == "id"
+    assert "drive-file-123" in caplog.text
 
 
 def test_config_enables_slack_upload_for_default_channel():
@@ -1238,11 +1286,6 @@ def test_config_enables_slack_upload_for_default_channel():
         "enabled": True,
         "bot_token_env": "SLACK_BOT_TOKEN",
         "channel_id_env": "SLACK_CHANNEL_ID",
-    }
-    assert config.channels["new_channel"].google_drive == {
-        "enabled": False,
-        "credentials_env": "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
-        "folder_id_env": "GOOGLE_DRIVE_FOLDER_ID",
     }
 
 
@@ -1282,6 +1325,13 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     assert "steps.settings.outputs.channel" not in generation_step["run"]
     assert generation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
     assert generation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    for secret in (
+        "GDRIVE_CLIENT_ID",
+        "GDRIVE_CLIENT_SECRET",
+        "GDRIVE_REFRESH_TOKEN",
+        "GDRIVE_FOLDER_ID",
+    ):
+        assert generation_step["env"][secret] == f"${{{{ secrets.{secret} }}}}"
     assert validation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
     assert validation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
     assert "raise SystemExit" in validation_step["run"]
@@ -1297,6 +1347,49 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     assert artifact_step["if"] == "always()"
     assert "steps.settings.outputs.output_dir" in artifact_step["with"]["path"]
     assert artifact_step["with"]["path"].endswith("/**")
+    assert "RCLONE_CONFIG_DATA" not in str(workflow)
+    assert "setup-rclone" not in str(workflow)
+
+
+def test_story_shorts_workflow_is_manual_artifact_only():
+    workflow_path = Path(__file__).parents[1] / ".github" / "workflows" / "story-shorts.yml"
+    workflow = auto_shorts.yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True))
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    steps = workflow["jobs"]["generate"]["steps"]
+    validation_step = next(step for step in steps if step.get("name") == "Validate required secrets")
+    ffmpeg_step = next(step for step in steps if step.get("name") == "Install and verify FFmpeg and ffprobe")
+    generation_step = next(step for step in steps if step.get("name") == "Generate story short")
+    artifact_step = steps[-1]
+
+    assert set(triggers) == {"workflow_dispatch"}
+    assert inputs["channel"]["default"] == "story_board"
+    assert inputs["topic"]["required"] is False
+    assert inputs["topic"]["default"] == ""
+    assert inputs["sample_20s"]["type"] == "boolean"
+    assert inputs["sample_20s"]["default"] is True
+    assert validation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    assert validation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    assert "raise SystemExit" in validation_step["run"]
+    assert ffmpeg_step["run"].count("-version") == 2
+    assert generation_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert generation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    assert generation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    for secret in (
+        "GDRIVE_CLIENT_ID",
+        "GDRIVE_CLIENT_SECRET",
+        "GDRIVE_REFRESH_TOKEN",
+        "GDRIVE_FOLDER_ID",
+    ):
+        assert generation_step["env"][secret] == f"${{{{ secrets.{secret} }}}}"
+    assert "--channel" in generation_step["run"]
+    assert 'if topic:' in generation_step["run"]
+    assert "args.append(\"--sample-20s\")" in generation_step["run"]
+    assert artifact_step["uses"] == "actions/upload-artifact@v4"
+    assert artifact_step["if"] == "always()"
+    assert artifact_step["with"]["path"] == "output/shorts_runs/**"
+    assert "RCLONE_CONFIG_DATA" not in str(workflow)
+    assert "gdrive:" not in str(workflow)
 
 
 def test_story_board_channel_profile_is_configured_and_isolated():

@@ -4,6 +4,7 @@
 !.github/
 !.github/workflows/
 !.github/workflows/auto-shorts*.yml
+!.github/workflows/story-shorts.yml
 data
 **/__pycache__
 .pytest_cache

@@ -26,6 +26,7 @@ COPY requirements-dev.txt .
 RUN pip install -r requirements-dev.txt
 COPY tests/ tests/
 COPY .github/workflows/auto-shorts*.yml .github/workflows/
+COPY .github/workflows/story-shorts.yml .github/workflows/
 USER app
 ENTRYPOINT ["python", "-m", "pytest", "-p", "no:cacheprovider"]
 CMD ["-q"]
