@@ -139,3 +139,21 @@ jobs:
           path: ${{ steps.settings.outputs.output_dir }}/**
           if-no-files-found: warn
           retention-days: 14
+      - name: Set up Rclone
+        if: always()
+        uses: AnimMouse/setup-rclone@v1
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONFIG_DATA }}
+
+      - name: Upload generated Short to Google Drive
+        if: always()
+        run: |
+          CHANNEL="${{ inputs.channel || 'story_board' }}"
+          LATEST_VIDEO=$(find "output/shorts_runs/$CHANNEL" -name "final_short.mp4" | sort | tail -n 1)
+          if [ -n "$LATEST_VIDEO" ] && [ -f "$LATEST_VIDEO" ]; then
+            RUN_DIR=$(basename "$(dirname "$LATEST_VIDEO")")
+            rclone copyto "$LATEST_VIDEO" "gdrive:Shorts/$CHANNEL/${RUN_DIR}_final_short.mp4"
+            echo "Uploaded $LATEST_VIDEO to Google Drive -> Shorts/$CHANNEL/${RUN_DIR}_final_short.mp4"
+          else
+            echo "No final_short.mp4 found to upload."
+          fi

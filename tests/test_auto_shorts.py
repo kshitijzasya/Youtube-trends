@@ -1254,9 +1254,11 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     workflow = auto_shorts.yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     triggers = workflow.get("on", workflow.get(True))
     channel_input = triggers["workflow_dispatch"]["inputs"]["channel"]
+    topic_input = triggers["workflow_dispatch"]["inputs"]["topic"]
 
     assert channel_input["default"] == "story_board"
     assert channel_input["required"] is True
+    assert topic_input["required"] is False
     assert set(triggers) == {"workflow_dispatch"}
     steps = next(iter(workflow["jobs"].values()))["steps"]
     settings_step = next(step for step in steps if step.get("id") == "settings")
@@ -1269,6 +1271,9 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     ffmpeg_step = next(
         step for step in steps if step.get("name") == "Install FFmpeg and ffprobe"
     )
+    setup_python_step = next(
+        step for step in steps if step.get("uses") == "actions/setup-python@v5"
+    )
     artifact_step = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
 
     assert settings_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
@@ -1280,6 +1285,7 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
     assert validation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
     assert validation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
     assert "raise SystemExit" in validation_step["run"]
+    assert steps.index(validation_step) < steps.index(setup_python_step)
     assert ffmpeg_step["run"].count("-version") == 2
     if workflow_name == "auto-shorts.yml":
         sample_input = triggers["workflow_dispatch"]["inputs"]["sample_20s"]
@@ -1287,6 +1293,7 @@ def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_o
         assert sample_input["default"] is True
         assert generation_step["env"]["SAMPLE_20S"] == "${{ inputs.sample_20s }}"
         assert "--sample-20s" in generation_step["run"]
+        assert 'if os.environ.get("TOPIC")' in generation_step["run"]
     assert artifact_step["if"] == "always()"
     assert "steps.settings.outputs.output_dir" in artifact_step["with"]["path"]
     assert artifact_step["with"]["path"].endswith("/**")

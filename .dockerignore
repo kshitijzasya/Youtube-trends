@@ -1,6 +1,9 @@
 .env
 .git
 .github
+!.github/
+!.github/workflows/
+!.github/workflows/auto-shorts*.yml
 data
 **/__pycache__
 .pytest_cache
