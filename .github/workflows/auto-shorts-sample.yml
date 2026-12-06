@@ -68,6 +68,20 @@ jobs:
           restore-keys: |
             auto-shorts-${{ steps.settings.outputs.channel }}-
 
+      - name: Validate media and notification secrets
+        env:
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import os
+
+          if not os.environ.get("POLLINATIONS_API_KEY", "").strip():
+              print("::warning title=Missing Actions secret::Add POLLINATIONS_API_KEY under Settings > Secrets and variables > Actions.")
+          if not os.environ.get("SLACK_WEBHOOK_URL", "").strip():
+              print("::warning title=Slack notifications disabled::Add SLACK_WEBHOOK_URL to receive failure and status notifications.")
+          PY
+
       - name: Generate 20-second story
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -89,7 +103,8 @@ jobs:
           ]
           if os.environ.get("TOPIC"):
               args.extend(["--topic", os.environ["TOPIC"]])
-          subprocess.run(args, check=True)
+          result = subprocess.run(args)
+          sys.exit(result.returncode)
           PY
 
       - name: Save channel run cache
