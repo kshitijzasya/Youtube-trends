@@ -1,0 +1,105 @@
+name: auto-shorts-sample-20s
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel profile from auto_shorts.channels
+        required: true
+        default: new_channel
+        type: string
+      topic:
+        description: Optional story premise
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-shorts-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  generate-sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FFmpeg and ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Read channel output directory
+        id: settings
+        env:
+          PYTHONPATH: src
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          python - <<'PY'
+          import os
+          from yt_trends.auto_shorts import load_config, select_channel
+
+          config = load_config("config.yaml")
+          profile = select_channel(config, os.environ["CHANNEL"])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"channel={profile.name}", file=output)
+              print(f"output_dir={profile.output_dir}", file=output)
+          PY
+
+      - name: Restore channel run cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.settings.outputs.output_dir }}
+          key: auto-shorts-${{ steps.settings.outputs.channel }}-sample-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            auto-shorts-${{ steps.settings.outputs.channel }}-
+
+      - name: Generate 20-second story
+        env:
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          CHANNEL: ${{ steps.settings.outputs.channel }}
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          args = [
+              sys.executable, "auto_shorts.py", "--config", "config.yaml",
+              "--channel", os.environ["CHANNEL"], "--sample-20s",
+          ]
+          if os.environ.get("TOPIC"):
+              args.extend(["--topic", os.environ["TOPIC"]])
+          subprocess.run(args, check=True)
+          PY
+
+      - name: Save channel run cache
+        if: always() && steps.settings.outputs.output_dir != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.settings.outputs.output_dir }}
+          key: auto-shorts-${{ steps.settings.outputs.channel }}-sample-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload run outputs and MP4 artifact
+        if: always() && steps.settings.outputs.output_dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-shorts-sample-${{ steps.settings.outputs.channel }}-${{ github.run_number }}
+          path: ${{ steps.settings.outputs.output_dir }}
+          if-no-files-found: warn
+          retention-days: 14

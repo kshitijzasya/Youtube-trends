@@ -96,16 +96,20 @@ To track more niches, add another block under `niches:`. Give it its own `slack_
 ```bash
 cd ~/Projects/yt-trends
 cp .env.example .env                 # replace blank values with your real keys
-python auto_shorts.py                # standalone topic/image flow; reads .env and config.yaml
+python auto_shorts.py                # standalone Pollinations story-to-video flow
 
 docker compose --profile test build              # build images (re-run after code changes)
 docker compose --profile test run --rm test       # offline tests; no database service
 docker compose run --rm yt-trends --dry-run       # real data, prints the report, no Slack
 docker compose run --rm yt-trends                 # posts to Slack
+
+docker build --target auto-shorts -t yt-trends-auto-shorts .
+docker run --rm --env-file .env -v "$PWD/output:/app/output" yt-trends-auto-shorts \
+  --channel new_channel --sample-20s
 ```
 
 For local `python auto_shorts.py` runs, `.env` is loaded automatically from the same directory as
-`config.yaml`. `.env.example` is only a blank template; fill `GEMINI_API_KEY` and
+`config.yaml`. `.env.example` is only a blank template; fill `POLLINATIONS_API_KEY` and
 `SLACK_WEBHOOK_URL` in the ignored `.env` file. Variables already exported in the shell take
 precedence over values in `.env`.
 
@@ -189,28 +193,42 @@ The report shows the score signals, each evidence video's Shorts/long-form estim
 and—when an LLM is available—a short hook suggestion for manual use. The daily pipeline does not invoke
 or depend on `auto_shorts.py`.
 
-## Standalone auto_shorts starter
+## Standalone auto_shorts story-video generator
 
-`auto_shorts.py` is an optional, separate command that asks Gemini for one `2BitDefence` topic and an
-illustrative image prompt, then generates a small set of images concurrently. Set `GEMINI_API_KEY`
-and `SLACK_WEBHOOK_URL` and run:
+`auto_shorts.py` is independent of the daily trends pipeline. It selects a channel profile, asks
+Pollinations to write a four-beat story, generates scene images and narration audio, adds readable
+text with Pillow, then assembles a vertical MP4 with FFmpeg. Set `POLLINATIONS_API_KEY` (and
+`SLACK_WEBHOOK_URL` if profile notifications are enabled). To upload the completed MP4, configure
+`SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` for the same Slack channel. The bot needs the `files:write`
+scope and must be a member of that channel. Run:
 
 ```bash
-python auto_shorts.py --config config.yaml
+python auto_shorts.py --config config.yaml --channel new_channel
+python auto_shorts.py --config config.yaml --channel new_channel --topic "A lost signal in the Arctic"
+python auto_shorts.py --config config.yaml --channel new_channel --script-only
+python auto_shorts.py --config config.yaml --channel new_channel --sample-20s
+python auto_shorts.py --config config.yaml --channel new_channel --dry-run
 ```
 
-The starter notifies Slack with the selected topic before beginning image generation, writes an asset
-manifest, and sends a completion message including paths and any partial failures. Its cron metadata,
-image count, parallel worker limit, output directory, enabled switch, and model settings are in the
-`auto_shorts` section of `config.yaml`. Missing keys use safe defaults; `enabled: false` makes the
-command exit before contacting Gemini or Slack, and `--force` overrides it. An OS crontab can invoke
-`python auto_shorts.py --config config.yaml` at the configured `cron`/`timezone`. GitHub Actions
-schedule triggers are UTC, so convert the configured local time and keep
-`.github/workflows/auto-shorts.yml` in sync. Run it manually with `workflow_dispatch` or schedule it
-independently of the daily trends workflow. Gemini
-image generation may be unavailable on some API tiers or due to quota/safety limits; the topic and
-prompt are retained and the failed image is reported without stopping other images or continuation.
-The workflow is never called by the daily trends pipeline.
+Pollinations defaults live in the top-level `pollinations` section; channel-specific niche, style,
+character anchor, model overrides, voice, image limit, and output directory live under
+`auto_shorts.channels`. Each channel has a separate cache root and run directory. Re-running with
+the same `--topic` resumes its stable cache; runs without a topic resume that channel's latest
+incomplete run. `--script-only` saves a script without making image/audio/video calls, while
+`--dry-run` prints the selected settings without making any API call. `--force` bypasses caches and
+overrides `auto_shorts.enabled: false`. `--sample-20s` (or `--max-seconds 20`) asks for a four-beat
+2D comic story with 45–55 narration words and caps the assembled video at 20 seconds.
+
+When `auto_shorts.channels.<name>.upload.enabled` is true, the video is shared to Slack after
+assembly. Webhook notifications report generation failures and upload errors. Incoming webhooks
+cannot upload files, so file sharing uses Slack's external file upload API and requires the bot token
+and channel ID; keep these values in `.env` locally and repository secrets in GitHub Actions.
+
+The configured cron/timezone values are metadata for an external scheduler. An OS crontab can invoke
+`python auto_shorts.py --config config.yaml --channel new_channel`; GitHub Actions schedule triggers
+are UTC, so convert the configured local time. The standalone Actions workflow currently remains
+manual-only and is not called by the daily trends workflow. Pollinations image failures use local
+Pillow graphic cards; failed text/audio requests leave completed files cached so a retry can resume.
 
 ## Project layout
 
@@ -222,7 +240,7 @@ src/yt_trends/
   __main__.py            CLI: --dry-run, --niche NAME, --config, --log-level
   pipeline.py            one niche end to end
   state.py               atomic JSON snapshots, channel baselines, handles, and reports
-  auto_shorts.py         standalone Gemini topic/image starter (not part of daily pipeline)
+  auto_shorts.py         standalone Pollinations story-to-video generator (not daily pipeline)
   youtube.py             YouTube Data API client (quota accounting, no key in errors)
   discovery.py           YouTube autocomplete (unofficial endpoint, fail-soft)
   scoring.py             video + topic scoring (pure functions)

@@ -35,3 +35,11 @@ USER app
 VOLUME ["/app/data"]
 ENTRYPOINT ["python", "-m", "yt_trends"]
 CMD []
+
+# ---- optional auto-shorts media runtime; daily trends remains lightweight -
+FROM base AS auto-shorts
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+USER app
+ENTRYPOINT ["python", "-m", "yt_trends.auto_shorts"]

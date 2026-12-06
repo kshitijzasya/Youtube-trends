@@ -1,14 +1,33 @@
 name: auto-shorts-starter
 
 on:
-  # Scheduled runs are paused until Gemini generation is verified.
+  # Scheduled runs remain paused; this standalone workflow can be dispatched manually.
   workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel profile from auto_shorts.channels
+        required: false
+        default: new_channel
+        type: string
+      topic:
+        description: Optional story premise
+        required: false
+        type: string
+      sample_20s:
+        description: Generate a 20-second 2D comic sample
+        required: false
+        default: false
+        type: boolean
+      max_seconds:
+        description: Optional maximum duration (ignored when sample_20s is enabled)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: auto-shorts-starter
+  group: auto-shorts-${{ inputs.channel }}
   cancel-in-progress: false
 
 jobs:
@@ -23,6 +42,11 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Install FFmpeg and ffprobe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -30,20 +54,60 @@ jobs:
         id: settings
         env:
           PYTHONPATH: src
+          CHANNEL: ${{ inputs.channel }}
         run: |
           python - <<'PY'
           import os
-          from yt_trends.auto_shorts import load_config
+          from yt_trends.auto_shorts import load_config, select_channel
 
+          config = load_config('config.yaml')
+          profile = select_channel(config, os.environ.get("CHANNEL") or None)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"output_dir={load_config('config.yaml').output_dir}", file=output)
+              print(f"channel={profile.name}", file=output)
+              print(f"output_dir={profile.output_dir}", file=output)
           PY
 
-      - name: Generate topic and assets
+      - name: Restore channel run cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.settings.outputs.output_dir }}
+          key: auto-shorts-${{ steps.settings.outputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            auto-shorts-${{ steps.settings.outputs.channel }}-
+
+      - name: Generate story short
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: python auto_shorts.py --config config.yaml
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          CHANNEL: ${{ steps.settings.outputs.channel }}
+          TOPIC: ${{ inputs.topic }}
+          SAMPLE_20S: ${{ inputs.sample_20s }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          args = [sys.executable, "auto_shorts.py", "--config", "config.yaml",
+                  "--channel", os.environ["CHANNEL"]]
+          if os.environ.get("TOPIC"):
+              args.extend(["--topic", os.environ["TOPIC"]])
+          if os.environ.get("SAMPLE_20S", "").lower() == "true":
+              args.append("--sample-20s")
+          elif os.environ.get("MAX_SECONDS"):
+              args.extend(["--max-seconds", os.environ["MAX_SECONDS"]])
+          subprocess.run(args, check=True)
+          PY
+
+      - name: Save channel run cache
+        if: always() && hashFiles(format('{0}/**', steps.settings.outputs.output_dir)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.settings.outputs.output_dir }}
+          key: auto-shorts-${{ steps.settings.outputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload generated assets and manifest
         if: always() && hashFiles(format('{0}/**', steps.settings.outputs.output_dir)) != ''

@@ -13,18 +13,46 @@ llm:
   gemini_fallback_models: [gemini-2.5-flash, gemini-flash-latest]   # tried in order if the main model is overloaded (HTTP 503)
   temperature: 0.4
 
+pollinations:
+  base_url: "https://gen.pollinations.ai"
+  text_model: "openai"
+  image_model: "flux"
+  audio_model: "nova" # Voice shorthand; resolves to openai/tts-1 with the nova voice
+  max_images_per_run: 4
+
 auto_shorts:
-  enabled: true                         # set false to make scheduled/manual runs no-op; --force overrides
-  cron: "0 4 * * *"                     # local wall clock; scheduler must use the timezone below
+  enabled: true                         # set false to make runs no-op; --force overrides
+  cron: "0 4 * * *"                     # metadata only; OS/GitHub scheduler invokes python auto_shorts.py --config config.yaml
   timezone: Asia/Kolkata
-  notify_topic_first: true              # send selected topic to Slack before starting images
-  max_workers: 4                        # concurrent image-generation requests
+  notify_topic_first: true              # send selected story title to Slack before starting images
+  max_workers: 4                        # concurrent scene-image requests
   output_dir: output/shorts_runs
-  niche: 2BitDefence
-  topic_model: gemini-3.5-flash-lite   # recommended by Gemini for new API users
-  image_model: gemini-3.5-flash-lite     # image generation may require model/tier access
+  default_channel: new_channel
   slack_webhook_env: SLACK_WEBHOOK_URL
-  image_count: 3
+  ffmpeg_binary: ffmpeg
+  ffprobe_binary: ffprobe
+  video_width: 1080
+  video_height: 1920
+  fps: 30
+  channels:
+    # Copy this profile and customize it for each independent channel.
+    new_channel:
+      niche: "Describe the new channel's niche here"
+      story_style: "Cinematic, concise, emotionally grounded original stories"
+      character_style_anchor: "Define an original character's appearance and keep it consistent across every scene"
+      text_model: openai
+      image_model: flux
+      audio_voice: nova
+      audio_model: openai/tts-1
+      max_images_per_run: 4
+      output_dir: output/shorts_runs/new_channel
+      notifications:
+        enabled: true
+        slack_webhook_env: SLACK_WEBHOOK_URL
+      upload:
+        enabled: true
+        bot_token_env: SLACK_BOT_TOKEN
+        channel_id_env: SLACK_CHANNEL_ID
 
 niches:
   - name: 2BitDefence                      # shown in the Slack header; also guides defense topic grouping
