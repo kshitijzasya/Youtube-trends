@@ -61,6 +61,38 @@ class FakeSession:
         return self.responses.pop(0)
 
 
+class FakeGeminiModels:
+    def __init__(self):
+        self.calls = []
+        self.on_call = None
+
+    def generate_content(self, *, model, contents, config):
+        call = {"model": model, "contents": contents, "config": config}
+        self.calls.append(call)
+        if self.on_call:
+            self.on_call(contents)
+        if "Choose exactly one original short-video story idea" in contents:
+            text = text_response().json()["candidates"][0]["content"]["parts"][0]["text"]
+        elif "45-55 spoken narration words total" in contents:
+            text = sample_story_response().json()["choices"][0]["message"]["content"]
+        else:
+            text = story_response().json()["choices"][0]["message"]["content"]
+        return SimpleNamespace(text=text)
+
+
+class FakeGeminiClient:
+    def __init__(self):
+        self.models = FakeGeminiModels()
+
+
+@pytest.fixture(autouse=True)
+def fake_gemini_sdk(monkeypatch):
+    client = FakeGeminiClient()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr("yt_trends.llm.genai.Client", lambda api_key: client)
+    return client
+
+
 class RecordingNotifier:
     def __init__(self, events=None):
         self.messages = []
@@ -140,7 +172,7 @@ def test_loads_standalone_defaults_from_yaml(tmp_path):
     assert config.max_workers == 4
     assert config.output_dir == Path("images")
     assert config.niche == "original short-form stories"
-    assert config.topic_model == "gemini-3.5-flash-lite"
+    assert config.topic_model == "gemini-4-hydrogen"
     assert config.image_model == "gemini-3.5-flash-lite-image"
     assert config.output_path == Path("images/topic.png")
     assert config.pollinations_base_url == "https://gen.pollinations.ai"
@@ -183,11 +215,12 @@ def test_new_config_values_and_legacy_schedule_key_are_supported(tmp_path):
     assert config.output_dir == Path("generated/assets")
 
 
-def test_run_generates_one_topic_and_saves_gemini_image(tmp_path, monkeypatch, capsys):
+def test_run_generates_one_topic_and_saves_gemini_image(
+    tmp_path, monkeypatch, capsys, fake_gemini_sdk
+):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     image = b"mock-png-bytes"
     session = FakeSession(
-        text_response(),
         Response(payload={"candidates": [{
             "content": {"parts": [{
                 "inlineData": {"mimeType": "image/png", "data": base64.b64encode(image).decode()}
@@ -208,9 +241,9 @@ def test_run_generates_one_topic_and_saves_gemini_image(tmp_path, monkeypatch, c
     assert saved_path == output_path.with_name("topic_image_01.png")
     assert saved_path.read_bytes() == image
     assert "Topic: F-35 production deal" in capsys.readouterr().out
-    assert len(session.calls) == 2
-    assert all(call[1]["headers"]["x-goog-api-key"] == "test-key" for call in session.calls)
-    assert session.calls[1][1]["json"]["generationConfig"]["responseModalities"] == ["IMAGE"]
+    assert len(session.calls) == 1
+    assert mock_gemini_sdk.models.calls[0]["model"] == "gemini-4-hydrogen"
+    assert "Choose exactly one original" in mock_gemini_sdk.models.calls[0]["contents"]
     assert result.manifest_path.exists()
 
 
@@ -227,7 +260,7 @@ def test_image_failures_keep_topic_and_print_fallback(
     tmp_path, monkeypatch, capsys, image_response, expected
 ):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    session = FakeSession(text_response(), image_response)
+    session = FakeSession(image_response)
 
     result = run(
         AutoShortsConfig(output_path=tmp_path / "topic.png", output_dir=tmp_path,
@@ -248,7 +281,7 @@ def test_image_failures_keep_topic_and_print_fallback(
 
 def test_image_generator_provider_boundary_can_be_replaced(tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    session = FakeSession(text_response())
+    session = FakeSession()
 
     class OtherProvider:
         def __init__(self):
@@ -271,7 +304,7 @@ def test_image_generator_provider_boundary_can_be_replaced(tmp_path, monkeypatch
 
     assert result.image_paths == (output_path.with_name("topic_01.png"),)
     assert provider.prompt.startswith("Editorial illustration")
-    assert len(session.calls) == 1
+    assert len(session.calls) == 0
 
 
 def test_missing_api_key_fails_clearly(monkeypatch):
@@ -374,7 +407,7 @@ def test_force_overrides_disabled_setting(tmp_path, monkeypatch):
 
     result = run(
         AutoShortsConfig(enabled=False, output_dir=tmp_path, image_count=1, max_workers=1),
-        session=FakeSession(text_response()),
+        session=FakeSession(),
         image_generator=type("Generator", (), {"generate": lambda self, prompt, path: path})(),
         notifier=notifier,
         force=True,
@@ -394,7 +427,7 @@ def test_can_disable_early_topic_notification(tmp_path, monkeypatch):
             image_count=1,
             max_workers=1,
         ),
-        session=FakeSession(text_response()),
+        session=FakeSession(),
         image_generator=type("Generator", (), {"generate": lambda self, prompt, path: path})(),
         notifier=notifier,
     )
@@ -404,18 +437,16 @@ def test_can_disable_early_topic_notification(tmp_path, monkeypatch):
     assert "completed" in notifier.messages[0]
 
 
-def test_notifies_topic_before_parallel_images_then_continues(tmp_path, monkeypatch):
+def test_notifies_topic_before_parallel_images_then_continues(
+    tmp_path, monkeypatch, fake_gemini_sdk
+):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     events = []
     barrier = threading.Barrier(2)
-    session = FakeSession(text_response())
-    original_post = session.post
-
-    def record_topic_request(url, **kwargs):
-        events.append("topic")
-        return original_post(url, **kwargs)
-
-    session.post = record_topic_request
+    session = FakeSession()
+    fake_gemini_sdk.models.on_call = lambda prompt: (
+        events.append("topic") if "Choose exactly one original" in prompt else None
+    )
     notifier = RecordingNotifier(events)
 
     class ParallelGenerator:
@@ -479,7 +510,7 @@ def test_one_image_failure_warns_but_continues_and_reports_success(tmp_path, mon
     result = run(
         AutoShortsConfig(output_path=tmp_path / "topic.png", output_dir=tmp_path,
                          image_count=2, max_workers=2),
-        session=FakeSession(text_response()),
+        session=FakeSession(),
         image_generator=PartialGenerator(),
         notifier=notifier,
         continuation=Continuation(),
@@ -613,19 +644,17 @@ def test_run_story_checks_media_tools_before_pollinations(tmp_path, monkeypatch)
 
 
 def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isolated(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fake_gemini_sdk
 ):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
     events = []
     image_barrier = threading.Barrier(2)
-    session = FakeSession(story_response())
-    original_post = session.post
-
-    def record_gemini(url, **kwargs):
-        events.append("pollinations")
-        return original_post(url, **kwargs)
-
-    session.post = record_gemini
+    session = FakeSession()
+    fake_gemini_sdk.models.on_call = lambda prompt: (
+        events.append("gemini-topic")
+        if "Choose exactly one original short-video story idea" in prompt
+        else None
+    )
 
     class OrderedNotifier(RecordingNotifier):
         def send(self, message):
@@ -669,14 +698,14 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
         notifier=notifier,
     )
 
-    assert events.index("pollinations") < events.index("slack") < events.index("image")
+    assert events.index("gemini-topic") < events.index("slack") < events.index("image")
     assert events.count("image") == 4
     assert events.index("voiceover") < events.index("render")
     assert result.channel == "new_channel"
     assert result.video_path and result.video_path.is_file()
     assert result.manifest_path.is_file()
     assert result.manifest_path.parent.parent == tmp_path / "new_channel" / "runs"
-    assert "*Topic:* The Quiet Signal" in notifier.messages[0]
+    assert "*Topic:* F-35 production deal" in notifier.messages[0]
 
 
 def test_run_story_disabled_skips_api_calls(monkeypatch):
@@ -709,7 +738,7 @@ def test_run_story_uses_image_fallback_and_still_writes_manifest(tmp_path, monke
     with pytest.raises(AutoShortsError, match="ffmpeg missing"):
         run_story(
             profile_config(tmp_path, notify=False),
-            session=FakeSession(story_response()),
+            session=FakeSession(),
             image_generator=BrokenImage(),
             voiceover_generator=Voiceover(),
         )
@@ -771,11 +800,10 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
     assert output.read_bytes() == b"mock-media"
 
 
-def test_pollinations_client_uses_text_image_and_audio_endpoints():
+def test_pollinations_client_uses_only_image_and_audio_endpoints():
     image = b"image-bytes"
     audio = b"audio-bytes"
     session = FakeSession(
-        Response(payload={"choices": [{"message": {"content": '{"ok": true}'}}]}),
         Response(content=image, headers={"Content-Type": "image/png"}),
         Response(content=audio, headers={"Content-Type": "audio/mpeg"}),
     )
@@ -783,20 +811,14 @@ def test_pollinations_client_uses_text_image_and_audio_endpoints():
         "https://gen.pollinations.ai/", "test-key", session, timeout=30
     )
 
-    text = client.generate_text("write a story", "openai")
     image_bytes = client.generate_image("a scene / 1", "flux", 1080, 1920, 42)
     audio_bytes = client.generate_audio("spoken words", "openai/tts-1", "nova")
 
-    assert text == '{"ok": true}'
     assert image_bytes == image
     assert audio_bytes == audio
-    assert session.calls[0][0] == "https://gen.pollinations.ai/v1/chat/completions"
-    assert session.calls[0][1]["headers"]["Authorization"] == "Bearer test-key"
-    assert session.calls[0][1]["json"]["model"] == "openai"
-    assert [message["role"] for message in session.calls[0][1]["json"]["messages"]] == [
-        "system", "user",
-    ]
+    assert session.calls == []
     assert session.get_calls[0][0].endswith("/image/a%20scene%20%2F%201")
+    assert session.get_calls[0][1]["headers"]["Authorization"] == "Bearer test-key"
     assert session.get_calls[0][1]["params"] == {
         "model": "flux", "width": 1080, "height": 1920, "seed": 42,
     }
@@ -858,7 +880,7 @@ def test_ffprobe_duration_is_read_from_exact_command_output(tmp_path, monkeypatc
 
 def test_script_only_and_dry_run_skip_media_requests(tmp_path, monkeypatch):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
-    session = FakeSession(story_response())
+    session = FakeSession()
 
     result = run_story(
         profile_config(tmp_path, notify=False),
@@ -890,10 +912,7 @@ def test_failed_audio_retry_reuses_script_and_scene_images(tmp_path, monkeypatch
             Image.new("RGB", (108, 192), color=(20, 40, 60)).save(output_path)
             return output_path
 
-    first_session = FakeSession(
-        story_response(),
-        Response(status_code=503, content=b"temporarily unavailable"),
-    )
+    first_session = FakeSession(Response(status_code=503, content=b"temporarily unavailable"))
     with pytest.raises(AutoShortsError, match="voiceover request failed"):
         run_story(
             profile,
@@ -1018,7 +1037,6 @@ def test_run_story_uploads_video_and_records_slack_status(tmp_path, monkeypatch)
     )
     config = replace(config, channels={"new_channel": upload_profile})
     session = FakeSession(
-        story_response(),
         Response(payload={
             "ok": True,
             "upload_url": "https://files.slack.test/upload",
@@ -1098,10 +1116,10 @@ def test_unknown_channel_error_lists_configured_profiles():
 
 
 def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fake_gemini_sdk
 ):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
-    session = FakeSession(sample_story_response())
+    session = FakeSession()
     image_calls = []
     render_args = {}
 
@@ -1136,7 +1154,7 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
         max_seconds=20,
     )
 
-    prompt = session.calls[0][1]["json"]["messages"][1]["content"]
+    prompt = fake_gemini_sdk.models.calls[-1]["contents"]
     assert "45-55 spoken narration words total" in prompt
     assert "2D comic story" in prompt
     assert len(image_calls) == 4
