@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -1402,6 +1403,22 @@ def run_story(
         return None
 
     profile = select_channel(config, channel)
+    voice_override = (
+        os.environ.get("STORY_VOICE", "").strip()
+        or os.environ.get("POLLINATIONS_AUDIO_VOICE", "").strip()
+    )
+    if voice_override:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,48}", voice_override):
+            raise AutoShortsError(
+                "STORY_VOICE and POLLINATIONS_AUDIO_VOICE must be a valid voice identifier"
+            )
+        profile = replace(profile, audio_voice=voice_override)
+    log.info(
+        "Starting auto_shorts run for channel=%s with narration voice=%s and audio model=%s",
+        profile.name,
+        profile.audio_voice,
+        profile.audio_model,
+    )
     if max_seconds is not None and (
         not isinstance(max_seconds, int) or isinstance(max_seconds, bool) or max_seconds < 1
     ):
@@ -1570,6 +1587,13 @@ def run_story(
         and final_video.stat().st_size
     ):
         cached_warnings = list(completed_manifest.get("warnings", []))
+        audio_metadata = {
+            "audio_voice": profile.audio_voice,
+            "audio_model": profile.audio_model,
+        }
+        if any(completed_manifest.get(key) != value for key, value in audio_metadata.items()):
+            completed_manifest.update(audio_metadata)
+            _write_json(manifest_path, completed_manifest)
         slack_upload = completed_manifest.get("slack_upload", {})
         upload_status = slack_upload.get("status") if isinstance(slack_upload, dict) else None
         if upload_enabled and upload_status != "uploaded":
@@ -1661,6 +1685,8 @@ def run_story(
             "timestamp": timestamp,
             "channel": profile.name,
             "topic": story.title,
+            "audio_voice": profile.audio_voice,
+            "audio_model": profile.audio_model,
             "max_seconds": max_seconds,
             "voiceover_duration_seconds": audio_duration,
             "video_duration_seconds": video_duration,

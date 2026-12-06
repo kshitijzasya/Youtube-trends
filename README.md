@@ -196,7 +196,7 @@ or depend on `auto_shorts.py`.
 ## Standalone auto_shorts story-video generator
 
 `auto_shorts.py` is independent of the daily trends pipeline. It selects a channel profile, uses
-the shared Google GenAI text client for topic/idea and four-beat story generation, and uses
+the shared Google GenAI text client for topic/idea and structured workplace story generation, and uses
 Pollinations only for scene images and narration audio. Pillow draws the captions and FFmpeg
 assembles a vertical MP4 with subtle per-scene zoom/pan, constant 30fps `yuv420p` output,
 normalized narration, and fast-start metadata. Set `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` (and
@@ -220,8 +220,12 @@ separate cache root and run directory. Re-running with
 the same `--topic` resumes its stable cache; runs without a topic resume that channel's latest
 incomplete run. `--script-only` saves a script without making image/audio/video calls, while
 `--dry-run` prints the selected settings without making any API call. `--force` bypasses caches and
-overrides `auto_shorts.enabled: false`. `--sample-20s` (or `--max-seconds 20`) asks for a four-beat
-2D comic story with 45–55 narration words and caps the assembled video at 20 seconds.
+overrides `auto_shorts.enabled: false`. `--sample-20s` (or `--max-seconds 20`) asks for a 3–4-scene
+2D comic story with 45–55 narration words and caps the assembled video at 20 seconds. `story_board`
+uses the `onyx` narration voice by default; `STORY_VOICE` overrides `POLLINATIONS_AUDIO_VOICE`,
+which overrides the configured voice. In GitHub Actions, set either value as an environment
+variable to override the default. Gemini is used only for text and script generation, while
+Pollinations at `https://gen.pollinations.ai` handles image and narration-media generation.
 
 When `auto_shorts.channels.<name>.upload.enabled` is true, the video is shared to Slack after
 assembly. Webhook notifications report generation failures and upload errors. Incoming webhooks

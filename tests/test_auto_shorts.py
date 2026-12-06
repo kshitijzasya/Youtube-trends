@@ -703,6 +703,7 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
     tmp_path, monkeypatch, fake_gemini_sdk
 ):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
+    monkeypatch.setenv("POLLINATIONS_AUDIO_VOICE", "onyx")
     events = []
     image_barrier = threading.Barrier(2)
     session = FakeSession()
@@ -729,7 +730,7 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
     class Voiceover:
         def generate(self, narration, voice_id, output_path):
             events.append("voiceover")
-            assert voice_id == "nova"
+            assert voice_id == "onyx"
             output_path.write_bytes(b"audio")
             return output_path
 
@@ -768,6 +769,8 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
         with Image.open(path) as image:
             assert image.size == (1080, 1920)
     manifest = json.loads(result.manifest_path.read_text())
+    assert manifest["audio_voice"] == "onyx"
+    assert manifest["audio_model"] == "openai/tts-1"
     assert manifest["render_validation"]["status"] == "passed"
     assert manifest["render_validation"]["scene_images_valid"] is True
     assert [beat["beat"] for beat in manifest["beat_durations"]] == [
@@ -835,6 +838,50 @@ def test_run_story_aborts_on_scene_failure_and_notifies_slack(tmp_path, monkeypa
     assert "*Run:*" in message
     assert "*Topic:* The Quiet Signal" in message
     assert "provider quota" in message
+
+
+def test_run_story_aborts_on_audio_probe_failure_and_alerts_slack(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+
+    class Images:
+        def generate(self, prompt, output_path):
+            save_patterned_image(output_path)
+            return output_path
+
+    class Voiceover:
+        def generate(self, narration, voice, output_path):
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"audio")
+            return output_path
+
+    def fail_probe(path, binary):
+        raise AutoShortsError("ffprobe could not validate generated audio")
+
+    def fail_if_rendered(*args, **kwargs):
+        raise AssertionError("FFmpeg must not run when audio duration is invalid")
+
+    monkeypatch.setattr(auto_shorts, "probe_duration", fail_probe)
+    monkeypatch.setattr(auto_shorts, "render_vertical_video", fail_if_rendered)
+    slack_session = FakeSession(Response(payload={"ok": True}))
+
+    with pytest.raises(AutoShortsError, match="ffprobe could not validate"):
+        run_story(
+            profile_config(tmp_path, notify=False),
+            session=slack_session,
+            image_generator=Images(),
+            voiceover_generator=Voiceover(),
+        )
+
+    run_dir = next((tmp_path / "new_channel" / "runs").iterdir())
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["render_validation"]["voiceover_duration_valid"] is False
+    assert slack_session.calls[0][0].endswith("/chat.postMessage")
+    assert "ffprobe could not validate generated audio" in slack_session.calls[0][1]["json"]["text"]
 
 
 def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypatch):
@@ -1703,6 +1750,8 @@ def test_story_shorts_workflow_is_manual_artifact_only():
     assert generation_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
     assert generation_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
     assert generation_step["env"]["POLLINATIONS_API_KEY"] == "${{ secrets.POLLINATIONS_API_KEY }}"
+    assert generation_step["env"]["POLLINATIONS_AUDIO_VOICE"] == "${{ vars.POLLINATIONS_AUDIO_VOICE }}"
+    assert generation_step["env"]["STORY_VOICE"] == "${{ vars.STORY_VOICE }}"
     for secret in (
         "GDRIVE_CLIENT_ID",
         "GDRIVE_CLIENT_SECRET",
@@ -1725,8 +1774,58 @@ def test_story_board_channel_profile_is_configured_and_isolated():
     profile = select_channel(config, "story_board")
 
     assert profile.name == "story_board"
+    assert profile.audio_voice == "onyx"
+    assert profile.audio_model == "openai/tts-1"
     assert profile.output_dir == Path("output/shorts_runs/story_board")
     assert profile.output_dir != config.channels["new_channel"].output_dir
+
+
+@pytest.mark.parametrize(
+    ("pollinations_voice", "story_voice", "expected_voice"),
+    [
+        (None, None, "onyx"),
+        ("fable", None, "fable"),
+        ("nova", "shimmer", "shimmer"),
+    ],
+)
+def test_story_board_audio_voice_defaults_and_environment_overrides(
+    tmp_path, monkeypatch, caplog, fake_gemini_sdk,
+    pollinations_voice, story_voice, expected_voice,
+):
+    base_config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profiles = dict(base_config.channels)
+    profiles["story_board"] = replace(
+        profiles["story_board"],
+        output_dir=tmp_path / "story_board",
+        notifications_enabled=False,
+    )
+    config = replace(
+        base_config,
+        default_channel="story_board",
+        output_dir=tmp_path,
+        channels=profiles,
+    )
+    monkeypatch.delenv("POLLINATIONS_AUDIO_VOICE", raising=False)
+    monkeypatch.delenv("STORY_VOICE", raising=False)
+    if pollinations_voice:
+        monkeypatch.setenv("POLLINATIONS_AUDIO_VOICE", pollinations_voice)
+    if story_voice:
+        monkeypatch.setenv("STORY_VOICE", story_voice)
+    caplog.set_level(logging.INFO, logger=auto_shorts.__name__)
+
+    result = run_story(
+        config,
+        channel="story_board",
+        topic="The loyal analyst",
+        script_only=True,
+        force=True,
+    )
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["audio_voice"] == expected_voice
+    assert manifest["audio_model"] == "openai/tts-1"
+    assert f"narration voice={expected_voice}" in caplog.text
+    assert "audio model=openai/tts-1" in caplog.text
 
 
 def test_select_channel_normalizes_legacy_spacing_case_and_hyphens():

@@ -59,7 +59,7 @@ auto_shorts:
       story_style: "Warm 2D workplace-comeback comics with expressive clean line art, bold outlines, and flat cel colors"
       character_style_anchor: "Nia, a young Black woman with dark skin, short natural curls, round gold glasses, and a teal blazer with a small silver star pin; keep this appearance identical in every panel"
       image_model: flux
-      audio_voice: nova
+      audio_voice: onyx
       audio_model: openai/tts-1
       max_images_per_run: 4
       output_dir: output/shorts_runs/story_board
