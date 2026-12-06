@@ -811,7 +811,13 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
 
     monkeypatch.setattr(auto_shorts.shutil, "which", lambda binary: f"/usr/bin/{binary}")
     monkeypatch.setattr(auto_shorts, "_run_media_command", fake_run)
-    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 2.0)
+    probed_clips = []
+
+    def fake_probe(path, binary):
+        probed_clips.append(Path(path).name)
+        return 2.0
+
+    monkeypatch.setattr(auto_shorts, "probe_duration", fake_probe)
     config = AutoShortsConfig()
     output = run_dir / "story.mp4"
 
@@ -824,6 +830,7 @@ def test_render_vertical_video_invokes_mocked_ffmpeg_commands(tmp_path, monkeypa
     assert len(calls) == 6
     assert any("1080:1920" in " ".join(command) for command, _ in calls)
     assert any("yuv420p" in command for command, _ in calls)
+    assert probed_clips == [f"clip_{index:02d}.mp4" for index in range(1, 5)]
     scene_commands = [command for command, _ in calls[:4]]
     assert all("-fps_mode" in command and "cfr" in command for command in scene_commands)
     assert all("setsar=1" in " ".join(command) for command in scene_commands)
@@ -852,6 +859,54 @@ def test_render_rejects_flat_scene_and_invalid_duration_before_ffmpeg(tmp_path, 
             [image_path], story, [2.0], None, run_dir / "out.mp4", run_dir,
             AutoShortsConfig(),
         )
+
+
+def test_render_rejects_invalid_duration_before_ffmpeg(tmp_path, monkeypatch):
+    story = StoryScript(
+        "Test",
+        (StoryScene("setup", "Narration", "Caption", "visual"),),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    image_path = run_dir / "scene.png"
+    save_patterned_image(image_path)
+    monkeypatch.setattr(
+        auto_shorts, "_run_media_command",
+        lambda *args, **kwargs: pytest.fail("FFmpeg ran before duration validation"),
+    )
+
+    with pytest.raises(AutoShortsError, match="duration must be finite and positive"):
+        render_vertical_video(
+            [image_path], story, [float("nan")], None, run_dir / "out.mp4", run_dir,
+            AutoShortsConfig(),
+        )
+
+
+def test_render_stops_when_ffprobe_rejects_a_scene_clip(tmp_path, monkeypatch):
+    story = StoryScript(
+        "Test",
+        (StoryScene("setup", "Narration", "Caption", "visual"),),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    image_path = run_dir / "scene.png"
+    save_patterned_image(image_path)
+    commands = []
+
+    def fake_run(command, cwd=None):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"mock-media")
+
+    monkeypatch.setattr(auto_shorts, "_run_media_command", fake_run)
+    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 5.0)
+
+    with pytest.raises(AutoShortsError, match="scene 1 clip duration mismatch"):
+        render_vertical_video(
+            [image_path], story, [2.0], None, run_dir / "out.mp4", run_dir,
+            AutoShortsConfig(),
+        )
+
+    assert len(commands) == 1
 
 
 def test_cached_media_command_resolves_output_path_when_running_in_subdirectory(
@@ -912,6 +967,18 @@ def test_pollinations_client_uses_only_image_and_audio_endpoints():
     }
 
 
+def test_pollinations_client_normalizes_out_of_range_seed_before_request():
+    session = FakeSession(Response(content=b"image"))
+    client = auto_shorts.PollinationsClient(
+        "https://gen.pollinations.ai", "test-key", session
+    )
+
+    client.generate_image("scene", "flux", 1080, 1920, 2_147_483_648 + 73)
+
+    assert session.get_calls[0][1]["params"]["seed"] == 73
+    assert 0 <= session.get_calls[0][1]["params"]["seed"] <= 2_147_483_647
+
+
 def test_pollinations_image_generator_normalizes_vertical_png(tmp_path):
     source = Image.new("RGB", (300, 200), color=(200, 30, 20))
     source.paste((10, 200, 50), (0, 0, 150, 100))
@@ -919,17 +986,22 @@ def test_pollinations_image_generator_normalizes_vertical_png(tmp_path):
     source.save(payload, format="PNG")
 
     class ImageClient:
+        seed = None
+
         def generate_image(self, prompt, model, width, height, seed):
+            self.seed = seed
             return payload.getvalue()
 
     output = tmp_path / "scene.png"
-    generator = auto_shorts.PollinationsImageGenerator(ImageClient(), "flux", 108, 192)
+    client = ImageClient()
+    generator = auto_shorts.PollinationsImageGenerator(client, "flux", 108, 192)
 
     result = generator.generate("scene", output)
 
     with Image.open(result) as rendered:
         assert rendered.size == (108, 192)
         assert rendered.format == "PNG"
+    assert 0 <= client.seed <= 2_147_483_647
 
 
 def test_pollinations_image_request_sanitizes_prompt_and_logs_bad_request(caplog):
@@ -1102,6 +1174,16 @@ def test_20_second_sample_is_four_beats_and_45_to_55_words():
     with pytest.raises(AutoShortsError, match="45-55 words"):
         parse_story_script(story_response().json()["choices"][0]["message"]["content"],
                            word_range=(45, 55))
+
+
+def test_20_second_sample_rejects_long_captions():
+    response = json.loads(
+        sample_story_response().json()["choices"][0]["message"]["content"]
+    )
+    response["scenes"][0]["overlay_text"] = "One two three four five six seven eight nine"
+
+    with pytest.raises(AutoShortsError, match="captions must contain no more than eight words"):
+        parse_story_script(json.dumps(response), word_range=(45, 55))
 
 
 def test_story_board_generation_prompt_uses_workplace_comeback_arc():
@@ -1622,6 +1704,8 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
 
     prompt = fake_gemini_sdk.models.calls[-1]["contents"]
     assert "45-55 spoken narration words total" in prompt
+    assert "Each on-screen caption should be 2-8 words" in prompt
+    assert "summarize its own narration beat" in prompt
     assert "2D comic story" in prompt
     assert len(image_calls) == 4
     assert all("2D comic panel" in image_prompt for image_prompt in image_calls)

@@ -720,6 +720,9 @@ def _response_snippet(response: requests.Response, max_length: int = 300) -> str
     if not isinstance(text, str) or not text:
         content = getattr(response, "content", b"")
         text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else ""
+    text = "".join(
+        " " if unicodedata.category(char).startswith("C") else char for char in text
+    )
     text = " ".join(text.split())
     return text[:max_length] or "<empty response>"
 
@@ -754,6 +757,16 @@ class PollinationsClient:
             raise ImageGenerationError(
                 "Pollinations image dimensions must be positive integers", retryable=False
             )
+        if isinstance(seed, bool):
+            raise ImageGenerationError(
+                "Pollinations image seed must be an integer", retryable=False
+            )
+        try:
+            seed = int(seed) % 2_147_483_648
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ImageGenerationError(
+                "Pollinations image seed must be an integer", retryable=False
+            ) from exc
         url = f"{self.base_url}/image/{quote(prompt, safe='')}"
         try:
             response = self.session.get(
@@ -827,7 +840,7 @@ class PollinationsImageGenerator:
             )
         seed = int.from_bytes(
             hashlib.sha256(str(output_path).encode()).digest()[:4], "big"
-        )
+        ) & 0x7FFFFFFF
         for attempt in range(1, self._MAX_ATTEMPTS + 1):
             try:
                 image_bytes = self.client.generate_image(
@@ -956,6 +969,10 @@ def parse_story_script(text: str, word_range: tuple[int, int] | None = None) -> 
         raise AutoShortsError("20-second sample stories must contain exactly four beats")
     if any(not all((scene.narration, scene.caption_text, scene.visual_prompt)) for scene in scenes):
         raise AutoShortsError("every story scene needs narration, caption_text, and visual_prompt")
+    if word_range == (45, 55) and any(
+        len(scene.caption_text.split()) > 8 for scene in scenes
+    ):
+        raise AutoShortsError("20-second sample captions must contain no more than eight words")
     beat_positions = []
     for scene in scenes:
         if scene.beat not in _STORY_BEATS:
@@ -995,7 +1012,9 @@ def generate_story(client: FallbackLlm, profile: ChannelProfile,
         word_range = _word_range_for_duration(max_seconds)
         timing_request = (
             f"\nTarget duration: no more than about {max_seconds} seconds. Write "
-            f"{word_range[0]}-{word_range[1]} spoken narration words total."
+            f"{word_range[0]}-{word_range[1]} spoken narration words total. Each on-screen "
+            "caption should be 2-8 words, summarize its own narration beat, and appear in the "
+            "lower safe zone."
         )
     comic_request = (
         "\nMake this a 2D comic story: panel-like composition, expressive line art, bold outlines, "
@@ -1013,6 +1032,7 @@ Turning point: a client or workplace deadline exposes the cost of management's c
 employee responds professionally rather than sabotaging anyone.
 Resolution: show a clear reckoning and comeback through recognition, a better role, or a new
 opportunity. Keep the employee's appearance and defining details consistent in every scene.
+Use the same 2D comic-book art direction, line quality, and color palette across all four beats.
 Do not retell any existing video, copy dialogue, or use real people or companies.
 """.strip()
     prompt = f"""
@@ -1041,8 +1061,9 @@ Return JSON only, in this shape:
   ]
 }}
 
-Write exactly four scenes, one per beat in the order shown. Keep overlay_text concise (ideally
-under eight words), readable, and positioned in the lower safe zone. Make every scene_prompt
+Write exactly four scenes, one per beat in the order shown. Keep overlay_text concise (no more
+than eight words), readable, and faithful to its own beat's narration in the lower safe zone.
+Make every scene_prompt
 specific to its beat, but repeat the character anchor and art direction verbatim so the main
 character looks consistent in each image. Scene prompts must describe visuals only: no text,
 watermarks, or speech bubbles. Do not write factual claims about real people or current events
@@ -1981,6 +2002,19 @@ def run_story(
             completed_manifest["google_drive_upload"] = google_drive_upload_record
             completed_manifest["warnings"] = cached_warnings
             _write_json(manifest_path, completed_manifest)
+        if slack_bot_client:
+            try:
+                slack_bot_client.send_message(
+                    f":white_check_mark: auto_shorts completed\n"
+                    f"*Channel:* {slack.esc(profile.name)}\n"
+                    f"*Run:* `{slack.esc(run_id)}`\n"
+                    f"*Topic:* {slack.esc(story.title)}\n"
+                    f"*Video:* {slack.esc(str(final_video))}"
+                )
+            except Exception as exc:
+                cached_warnings.append(f"Slack completion notification failed: {exc}")
+                completed_manifest["warnings"] = cached_warnings
+                _write_json(manifest_path, completed_manifest)
         return StoryRunResult(
             run_id, profile.name, story, run_dir, final_video,
             run_dir / "voiceover.mp3", manifest_path,
@@ -2053,7 +2087,7 @@ def run_story(
                 write_manifest("failed")
         raise AutoShortsError(str(exc)) from exc
 
-    def abort_pre_render_validation(message: str, details: dict[str, Any]) -> None:
+    def abort_media_validation(message: str, details: dict[str, Any]) -> None:
         nonlocal slack_upload_status
         render_validation.update({"status": "failed", **details})
         warnings.append(message)
@@ -2062,7 +2096,7 @@ def run_story(
         if slack_bot_client:
             try:
                 slack_bot_client.send_message(
-                    f":x: auto_shorts pre-render validation failed\n"
+                    f":x: auto_shorts media validation failed\n"
                     f"*Channel:* {slack.esc(profile.name)}\n"
                     f"*Run:* `{slack.esc(run_id)}`\n"
                     f"*Topic:* {slack.esc(story.title)}\n"
@@ -2144,7 +2178,7 @@ def run_story(
     try:
         audio_duration = probe_duration(voiceover_path, config.ffprobe_binary)
     except AutoShortsError as exc:
-        abort_pre_render_validation(
+        abort_media_validation(
             str(exc), {"scene_images_valid": True, "voiceover_duration_valid": False}
         )
     video_duration = min(audio_duration, float(max_seconds)) if max_seconds else audio_duration
@@ -2159,7 +2193,7 @@ def run_story(
         or any(not math.isfinite(value) or value <= 0 for value in durations)
         or not duration_sum_valid
     ):
-        abort_pre_render_validation(
+        abort_media_validation(
             "beat duration validation failed before video assembly",
             {
                 "scene_images_valid": True,
@@ -2215,7 +2249,7 @@ def run_story(
                 f"ffprobe measured {final_video_duration:.3f}s"
             )
     except (AutoShortsError, OSError) as exc:
-        abort_pre_render_validation(
+        abort_media_validation(
             f"final video validation failed: {exc}",
             {
                 "scene_images_valid": True,
