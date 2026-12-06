@@ -1,6 +1,6 @@
 name: daily-trends
 
-on:
+on: 
   schedule:
     - cron: "30 3 * * *"   # 03:30 UTC = 09:00 IST. GitHub may start scheduled runs a few minutes late.
   workflow_dispatch:
