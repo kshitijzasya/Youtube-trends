@@ -226,13 +226,13 @@ When `auto_shorts.channels.<name>.upload.enabled` is true, the video is shared t
 assembly. Webhook notifications report generation failures and upload errors. Incoming webhooks
 cannot upload files, so file sharing uses Slack's external file upload API and requires the bot token
 and channel ID; keep these values in `.env` locally and repository secrets in GitHub Actions.
-For GitHub Actions, add `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` under the repository's
-**Settings → Secrets and variables → Actions**. The workflow warns if the Pollinations secret is
-missing, then reports the generator error without an extra Python traceback. `SLACK_WEBHOOK_URL` is
-optional, but is required for Slack status and
-error notifications; `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` are additionally required for MP4
-uploads. The configured `gemini-4-hydrogen` model is tried first, followed by the configured Gemini
-fallbacks.
+The auto-shorts GitHub workflows use the same `YTAI_KEY` environment as the daily workflow, so
+environment-scoped secrets there are available to both. Add `GEMINI_API_KEY` and
+`POLLINATIONS_API_KEY` to that environment (or as repository Actions secrets). The workflow warns if
+the Pollinations secret is missing, then reports the generator error without an extra Python
+traceback. `SLACK_WEBHOOK_URL` is optional, but is required for Slack status and error notifications;
+`SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` are additionally required for MP4 uploads. The configured
+`gemini-4-hydrogen` model is tried first, followed by the configured Gemini fallbacks.
 
 The configured cron/timezone values are metadata for an external scheduler. An OS crontab can invoke
 `python auto_shorts.py --config config.yaml --channel new_channel`; GitHub Actions schedule triggers

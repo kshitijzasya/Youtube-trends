@@ -27,6 +27,7 @@ jobs:
   generate-sample:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: YTAI_KEY
     steps:
       - uses: actions/checkout@v4
 
@@ -77,9 +78,9 @@ jobs:
           import os
 
           if not os.environ.get("POLLINATIONS_API_KEY", "").strip():
-              print("::warning title=Missing Actions secret::Add POLLINATIONS_API_KEY under Settings > Secrets and variables > Actions.")
+              print("::warning title=Missing Actions secret::Add POLLINATIONS_API_KEY to the YTAI_KEY environment or repository Actions secrets.")
           if not os.environ.get("SLACK_WEBHOOK_URL", "").strip():
-              print("::warning title=Slack notifications disabled::Add SLACK_WEBHOOK_URL to receive failure and status notifications.")
+              print("::warning title=Slack notifications disabled::Add SLACK_WEBHOOK_URL to the YTAI_KEY environment or repository Actions secrets.")
           PY
 
       - name: Generate 20-second story
