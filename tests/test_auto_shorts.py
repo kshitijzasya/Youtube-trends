@@ -1021,6 +1021,30 @@ def test_main_sends_generation_error_to_configured_slack_webhook(
     assert "POLLINATIONS_API_KEY is not set" in capsys.readouterr().err
 
 
+def test_main_reports_missing_webhook_without_masking_original_error(
+    tmp_path, monkeypatch, capsys
+):
+    config = profile_config(tmp_path)
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(auto_shorts, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(auto_shorts, "load_config", lambda path: config)
+    monkeypatch.setattr(auto_shorts, "requests", SimpleNamespace(Session=FakeSession))
+    monkeypatch.setattr(
+        auto_shorts, "run_story",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AutoShortsError("POLLINATIONS_API_KEY is not set")
+        ),
+    )
+
+    status = main(["--config", str(tmp_path / "config.yaml"), "--channel", "new_channel"])
+
+    error_output = capsys.readouterr().err
+    assert status == 1
+    assert "POLLINATIONS_API_KEY is not set" in error_output
+    assert "Slack error notification skipped" in error_output
+    assert "Traceback" not in error_output
+
+
 def test_run_story_uploads_video_and_records_slack_status(tmp_path, monkeypatch):
     monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
     monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")

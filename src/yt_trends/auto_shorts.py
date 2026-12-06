@@ -1981,7 +1981,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"auto_shorts: Slack error notification failed: {notification_exc}",
                     file=sys.stderr,
                 )
-        elif webhook is not configured:
+        elif should_notify:
             print("auto_shorts: Slack error notification skipped; webhook is not configured",
                   file=sys.stderr)
         return 1
