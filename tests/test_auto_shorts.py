@@ -1132,6 +1132,104 @@ def test_run_story_uploads_video_and_records_slack_status(tmp_path, monkeypatch)
     assert session.calls[-1][0].endswith("/files.completeUploadExternal")
 
 
+def test_google_drive_upload_failure_is_non_blocking_and_recorded(
+    tmp_path, monkeypatch, fake_gemini_sdk
+):
+    monkeypatch.setenv("POLLINATIONS_API_KEY", "test-key")
+    monkeypatch.setenv("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", '{"type":"service_account"}')
+    monkeypatch.setenv("GOOGLE_DRIVE_FOLDER_ID", "folder-123")
+    config = profile_config(tmp_path, notify=False)
+    profile = replace(
+        config.channels["new_channel"],
+        google_drive={
+            "enabled": True,
+            "credentials_env": "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
+            "folder_id_env": "GOOGLE_DRIVE_FOLDER_ID",
+        },
+    )
+    config = replace(config, channels={"new_channel": profile})
+
+    class Images:
+        def generate(self, prompt, output_path):
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (108, 192), color=(20, 40, 60)).save(output_path)
+            return output_path
+
+    class Voiceover:
+        def generate(self, narration, voice, output_path):
+            output_path.write_bytes(b"audio")
+            return output_path
+
+    class BrokenDriveUploader:
+        def upload(self, file_path, credentials_json, folder_id):
+            assert file_path.name == "final_short.mp4"
+            assert credentials_json == '{"type":"service_account"}'
+            assert folder_id == "folder-123"
+            raise auto_shorts.GoogleDriveUploadError("temporary network failure")
+
+    def finish_video(images, story, durations, voice, output, run_dir, config,
+                     audio_duration=None, max_seconds=None):
+        output.write_bytes(b"video")
+        return output
+
+    monkeypatch.setattr(auto_shorts, "probe_duration", lambda path, binary: 8.0)
+    monkeypatch.setattr(auto_shorts, "render_vertical_video", finish_video)
+
+    result = run_story(
+        config,
+        session=FakeSession(),
+        image_generator=Images(),
+        voiceover_generator=Voiceover(),
+        gemini_sdk_client=fake_gemini_sdk,
+        google_drive_uploader=BrokenDriveUploader(),
+    )
+
+    assert result.video_path and result.video_path.is_file()
+    manifest = json.loads(result.manifest_path.read_text())
+    assert manifest["status"] == "completed"
+    assert manifest["google_drive_upload"]["status"] == "failed"
+    assert any("temporary network failure" in warning for warning in manifest["warnings"])
+
+
+def test_google_drive_uploader_sends_multipart_video_to_drive(tmp_path, monkeypatch):
+    video_path = tmp_path / "final_short.mp4"
+    video_path.write_bytes(b"sample-video")
+    requests_made = []
+
+    class AuthorizedSession:
+        def __init__(self, credentials):
+            assert credentials == "parsed-credentials"
+
+        def post(self, url, **kwargs):
+            body = b"".join(kwargs["data"])
+            requests_made.append((url, kwargs, body))
+            return Response(payload={"id": "drive-file-123"})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        auto_shorts.ServiceAccountCredentials,
+        "from_service_account_info",
+        lambda info, scopes: "parsed-credentials",
+    )
+    monkeypatch.setattr(auto_shorts, "AuthorizedSession", AuthorizedSession)
+
+    file_id = auto_shorts.GoogleDriveUploader().upload(
+        video_path, '{"type":"service_account"}', "folder-123"
+    )
+
+    url, request, body = requests_made[0]
+    assert file_id == "drive-file-123"
+    assert url.endswith("/upload/drive/v3/files")
+    assert request["params"] == {"uploadType": "multipart", "fields": "id"}
+    assert request["headers"]["Content-Length"] == str(len(body))
+    assert b'"name": "final_short.mp4"' in body
+    assert b'"parents": ["folder-123"]' in body
+    boundary = request["headers"]["Content-Type"].split("boundary=", 1)[1]
+    assert body.endswith(f"\r\n--{boundary}--\r\n".encode())
+
+
 def test_config_enables_slack_upload_for_default_channel():
     config = load_config(Path(__file__).parents[1] / "config.yaml")
     upload = config.channels["new_channel"].upload
@@ -1141,6 +1239,38 @@ def test_config_enables_slack_upload_for_default_channel():
         "bot_token_env": "SLACK_BOT_TOKEN",
         "channel_id_env": "SLACK_CHANNEL_ID",
     }
+    assert config.channels["new_channel"].google_drive == {
+        "enabled": False,
+        "credentials_env": "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
+        "folder_id_env": "GOOGLE_DRIVE_FOLDER_ID",
+    }
+
+
+@pytest.mark.parametrize("workflow_name", ["auto-shorts.yml", "auto-shorts-sample.yml"])
+def test_short_workflow_passes_explicit_story_board_channel_and_always_uploads_outputs(
+    workflow_name,
+):
+    workflow_path = Path(__file__).parents[1] / ".github" / "workflows" / workflow_name
+    workflow = auto_shorts.yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True))
+    channel_input = triggers["workflow_dispatch"]["inputs"]["channel"]
+
+    assert channel_input["default"] == "story_board"
+    assert channel_input["required"] is True
+    steps = next(iter(workflow["jobs"].values()))["steps"]
+    settings_step = next(step for step in steps if step.get("id") == "settings")
+    generation_step = next(
+        step for step in steps if step.get("name", "").startswith("Generate")
+    )
+    artifact_step = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
+
+    assert settings_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert generation_step["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert "--channel" in generation_step["run"]
+    assert "steps.settings.outputs.channel" not in generation_step["run"]
+    assert artifact_step["if"] == "always()"
+    assert "steps.settings.outputs.output_dir" in artifact_step["with"]["path"]
+    assert artifact_step["with"]["path"].endswith("/**")
 
 
 def test_story_board_channel_profile_is_configured_and_isolated():

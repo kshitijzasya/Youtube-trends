@@ -6,8 +6,8 @@ on:
     inputs:
       channel:
         description: Channel profile from auto_shorts.channels
-        required: false
-        default: new_channel
+        required: true
+        default: story_board
         type: choice
         options:
           - new_channel
@@ -65,7 +65,10 @@ jobs:
           from yt_trends.auto_shorts import load_config, select_channel
 
           config = load_config('config.yaml')
-          profile = select_channel(config, os.environ.get("CHANNEL") or None)
+          channel = os.environ.get("CHANNEL", "").strip()
+          if not channel:
+              raise SystemExit("workflow input 'channel' must be provided")
+          profile = select_channel(config, channel)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"channel={profile.name}", file=output)
               print(f"output_dir={profile.output_dir}", file=output)
@@ -100,7 +103,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
-          CHANNEL: ${{ steps.settings.outputs.channel }}
+          CHANNEL: ${{ inputs.channel }}
           TOPIC: ${{ inputs.topic }}
           SAMPLE_20S: ${{ inputs.sample_20s }}
           MAX_SECONDS: ${{ inputs.max_seconds }}
@@ -110,8 +113,11 @@ jobs:
           import subprocess
           import sys
 
+          channel = os.environ.get("CHANNEL", "").strip()
+          if not channel:
+              raise SystemExit("workflow input 'channel' must be provided")
           args = [sys.executable, "auto_shorts.py", "--config", "config.yaml",
-                  "--channel", os.environ["CHANNEL"]]
+                  "--channel", channel]
           if os.environ.get("TOPIC"):
               args.extend(["--topic", os.environ["TOPIC"]])
           if os.environ.get("SAMPLE_20S", "").lower() == "true":
@@ -130,9 +136,10 @@ jobs:
           key: auto-shorts-${{ steps.settings.outputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload generated assets and manifest
-        if: always() && hashFiles(format('{0}/**', steps.settings.outputs.output_dir)) != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: auto-shorts-${{ github.run_number }}
-          path: ${{ steps.settings.outputs.output_dir }}
+          name: auto-shorts-${{ steps.settings.outputs.channel }}-${{ github.run_number }}
+          path: ${{ steps.settings.outputs.output_dir }}/**
+          if-no-files-found: warn
           retention-days: 14

@@ -54,6 +54,10 @@ auto_shorts:
         enabled: true
         bot_token_env: SLACK_BOT_TOKEN
         channel_id_env: SLACK_CHANNEL_ID
+      google_drive:
+        enabled: false
+        credentials_env: GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON
+        folder_id_env: GOOGLE_DRIVE_FOLDER_ID
     story_board:
       niche: "Original illustrated short-form stories"
       story_style: "Playful, cinematic 2D comic stories with concise narration"
@@ -70,6 +74,10 @@ auto_shorts:
         enabled: true
         bot_token_env: SLACK_BOT_TOKEN
         channel_id_env: SLACK_CHANNEL_ID
+      google_drive:
+        enabled: false
+        credentials_env: GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON
+        folder_id_env: GOOGLE_DRIVE_FOLDER_ID
 
 niches:
   - name: 2BitDefence                      # shown in the Slack header; also guides defense topic grouping

@@ -24,6 +24,9 @@ from uuid import uuid4
 import requests
 import yaml
 from dotenv import load_dotenv
+from google.auth.exceptions import GoogleAuthError
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.service_account import Credentials as ServiceAccountCredentials
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import slack
@@ -39,6 +42,10 @@ class AutoShortsError(RuntimeError):
 
 class ImageGenerationError(RuntimeError):
     """Raised when Gemini cannot return an image."""
+
+
+class GoogleDriveUploadError(AutoShortsError):
+    """Raised by an optional Google Drive upload adapter."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,7 @@ class ChannelProfile:
     notifications_enabled: bool = False
     slack_webhook_env: str | None = None
     upload: Mapping[str, Any] | None = None
+    google_drive: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +183,82 @@ class ContinuationStage(Protocol):
 
 class SlackNotifier(Protocol):
     def send(self, message: str) -> None: ...
+
+
+class GoogleDriveUploadHook(Protocol):
+    """Extension point for an optional Google Drive video uploader."""
+
+    def upload(self, file_path: Path, credentials_json: str, folder_id: str) -> str: ...
+
+
+class GoogleDriveUploader:
+    """Uploads one MP4 into a configured Google Drive folder."""
+
+    _SCOPE = "https://www.googleapis.com/auth/drive.file"
+
+    def __init__(self, timeout: int = 120) -> None:
+        self.timeout = timeout
+
+    def upload(self, file_path: Path, credentials_json: str, folder_id: str) -> str:
+        session = None
+        try:
+            credentials_info = json.loads(credentials_json)
+            if not isinstance(credentials_info, dict):
+                raise ValueError("service account credentials must be a JSON object")
+            credentials = ServiceAccountCredentials.from_service_account_info(
+                credentials_info, scopes=[self._SCOPE]
+            )
+            session = AuthorizedSession(credentials)
+            boundary = f"yt-trends-{uuid4().hex}"
+            metadata = json.dumps(
+                {"name": file_path.name, "parents": [folder_id]}
+            ).encode("utf-8")
+            prefix = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode("ascii") + metadata + (
+                f"\r\n--{boundary}\r\nContent-Type: video/mp4\r\n\r\n"
+            ).encode("ascii")
+            suffix = f"\r\n--{boundary}--\r\n".encode("ascii")
+
+            def multipart_body():
+                yield prefix
+                with file_path.open("rb") as media_file:
+                    while chunk := media_file.read(1024 * 1024):
+                        yield chunk
+                yield suffix
+
+            content_length = len(prefix) + file_path.stat().st_size + len(suffix)
+            response = session.post(
+                "https://www.googleapis.com/upload/drive/v3/files",
+                params={"uploadType": "multipart", "fields": "id"},
+                headers={
+                    "Content-Type": f"multipart/related; boundary={boundary}",
+                    "Content-Length": str(content_length),
+                },
+                data=multipart_body(),
+                timeout=self.timeout,
+            )
+            if response.status_code not in {200, 201}:
+                raise GoogleDriveUploadError(
+                    f"Google Drive API returned HTTP {response.status_code}"
+                )
+            payload = response.json()
+            file_id = payload.get("id") if isinstance(payload, dict) else None
+            if not isinstance(file_id, str) or not file_id.strip():
+                raise GoogleDriveUploadError(
+                    "Google Drive API response did not include a file ID"
+                )
+            return file_id.strip()
+        except GoogleDriveUploadError:
+            raise
+        except (GoogleAuthError, requests.RequestException, OSError, ValueError) as exc:
+            raise GoogleDriveUploadError(
+                f"Google Drive upload failed ({type(exc).__name__})"
+            ) from exc
+        finally:
+            if session is not None:
+                session.close()
 
 
 class WebhookSlackNotifier:
@@ -428,6 +512,7 @@ def load_config(path: str | Path) -> AutoShortsConfig:
             "niche", "story_style", "character_style_anchor", "elevenlabs_voice_id",
             "output_dir", "notifications", "upload", "text_model", "image_model",
             "audio_voice", "audio_model", "max_images_per_run", "gemini_model",
+            "google_drive",
         }
         unknown_profile_keys = set(profile_raw) - allowed_profile_keys
         if unknown_profile_keys:
@@ -470,14 +555,45 @@ def load_config(path: str | Path) -> AutoShortsConfig:
             profile_audio_model = "openai/tts-1"
         notifications = profile_raw.get("notifications") or {}
         upload = profile_raw.get("upload") or {}
-        if not isinstance(notifications, dict) or not isinstance(upload, dict):
-            raise AutoShortsError(f"auto_shorts.channels.{name}: notifications/upload must be mappings")
+        google_drive = profile_raw.get("google_drive") or {}
+        if (
+            not isinstance(notifications, dict)
+            or not isinstance(upload, dict)
+            or not isinstance(google_drive, dict)
+        ):
+            raise AutoShortsError(
+                f"auto_shorts.channels.{name}: notifications, upload, and google_drive must be mappings"
+            )
         allowed_upload_keys = {"enabled", "bot_token_env", "channel_id_env"}
         unknown_upload_keys = set(upload) - allowed_upload_keys
         if unknown_upload_keys:
             raise AutoShortsError(
                 f"auto_shorts.channels.{name}.upload: unknown key(s) {sorted(unknown_upload_keys)}"
             )
+        allowed_google_drive_keys = {"enabled", "credentials_env", "folder_id_env"}
+        unknown_google_drive_keys = set(google_drive) - allowed_google_drive_keys
+        if unknown_google_drive_keys:
+            raise AutoShortsError(
+                f"auto_shorts.channels.{name}.google_drive: "
+                f"unknown key(s) {sorted(unknown_google_drive_keys)}"
+            )
+        google_drive_enabled = google_drive.get("enabled", False)
+        if not isinstance(google_drive_enabled, bool):
+            raise AutoShortsError(
+                f"auto_shorts.channels.{name}.google_drive.enabled must be a boolean"
+            )
+        google_drive_envs = {
+            "credentials_env": google_drive.get(
+                "credentials_env", "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
+            ),
+            "folder_id_env": google_drive.get("folder_id_env", "GOOGLE_DRIVE_FOLDER_ID"),
+        }
+        for field_name, field_value in google_drive_envs.items():
+            if not isinstance(field_value, str) or not field_value.strip():
+                raise AutoShortsError(
+                    f"auto_shorts.channels.{name}.google_drive.{field_name} "
+                    "must be a non-empty environment variable name"
+                )
         upload_enabled = upload.get("enabled", False)
         if not isinstance(upload_enabled, bool):
             raise AutoShortsError(
@@ -520,6 +636,10 @@ def load_config(path: str | Path) -> AutoShortsConfig:
             notifications_enabled=notification_enabled,
             slack_webhook_env=profile_webhook_env,
             upload=dict(upload),
+            google_drive={
+                "enabled": google_drive_enabled,
+                **google_drive_envs,
+            },
         )
     output_dirs = [profile.output_dir.resolve() for profile in profiles.values()]
     if len(output_dirs) != len(set(output_dirs)):
@@ -1340,6 +1460,40 @@ def _valid_cached_image(path: Path) -> bool:
         return False
 
 
+def _attempt_google_drive_upload(
+    profile: ChannelProfile,
+    video_path: Path,
+    uploader: GoogleDriveUploadHook | None,
+    warnings: list[str],
+) -> dict[str, str]:
+    settings = profile.google_drive or {}
+    if not settings.get("enabled", False):
+        return {"status": "disabled"}
+
+    credentials_env = settings.get(
+        "credentials_env", "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
+    )
+    folder_id_env = settings.get("folder_id_env", "GOOGLE_DRIVE_FOLDER_ID")
+    credentials_json = os.environ.get(credentials_env, "").strip()
+    folder_id = os.environ.get(folder_id_env, "").strip()
+    if not credentials_json or not folder_id:
+        warnings.append(
+            "Google Drive upload skipped: configure non-empty "
+            f"{credentials_env} and {folder_id_env}"
+        )
+        return {"status": "skipped"}
+    try:
+        active_uploader = uploader or GoogleDriveUploader()
+        file_id = active_uploader.upload(video_path, credentials_json, folder_id)
+    except GoogleDriveUploadError as exc:
+        warnings.append(f"Google Drive upload failed: {exc}")
+        return {"status": "failed"}
+    if not isinstance(file_id, str) or not file_id.strip():
+        warnings.append("Google Drive upload failed: uploader returned no file ID")
+        return {"status": "failed"}
+    return {"status": "uploaded", "file_id": file_id.strip()}
+
+
 def _run_media_command(command: list[str], cwd: Path | None = None) -> None:
     try:
         subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True, timeout=900)
@@ -1464,6 +1618,7 @@ def run_story(
     voiceover_generator: VoiceoverGenerator | None = None,
     notifier: SlackNotifier | None = None,
     gemini_sdk_client=None,
+    google_drive_uploader: GoogleDriveUploadHook | None = None,
     force: bool = False,
     topic: str | None = None,
     dry_run: bool = False,
@@ -1558,6 +1713,12 @@ def run_story(
 
     upload_settings = profile.upload or {}
     upload_enabled = upload_settings.get("enabled", False)
+    google_drive_enabled = bool((profile.google_drive or {}).get("enabled", False))
+    google_drive_upload_record = (
+        completed_manifest.get("google_drive_upload", {"status": "pending"})
+        if isinstance(completed_manifest, dict)
+        else {"status": "pending" if google_drive_enabled else "disabled"}
+    )
     bot_token_env = upload_settings.get("bot_token_env", "SLACK_BOT_TOKEN")
     channel_id_env = upload_settings.get("channel_id_env", "SLACK_CHANNEL_ID")
     bot_token = os.environ.get(bot_token_env, "").strip()
@@ -1635,6 +1796,10 @@ def run_story(
         and completed_manifest.get("status") == "completed"
         and final_video.is_file()
         and final_video.stat().st_size
+        and (
+            not google_drive_enabled
+            or google_drive_upload_record.get("status") == "uploaded"
+        )
     ):
         cached_warnings = list(completed_manifest.get("warnings", []))
         slack_upload = completed_manifest.get("slack_upload", {})
@@ -1683,6 +1848,13 @@ def run_story(
                     cached_warnings.append(f"Slack completion notification failed: {exc}")
                     completed_manifest["warnings"] = cached_warnings
                     _write_json(manifest_path, completed_manifest)
+        if google_drive_enabled and google_drive_upload_record.get("status") != "uploaded":
+            google_drive_upload_record = _attempt_google_drive_upload(
+                profile, final_video, google_drive_uploader, cached_warnings
+            )
+            completed_manifest["google_drive_upload"] = google_drive_upload_record
+            completed_manifest["warnings"] = cached_warnings
+            _write_json(manifest_path, completed_manifest)
         return StoryRunResult(
             run_id, profile.name, story, run_dir, final_video,
             run_dir / "voiceover.mp3", manifest_path,
@@ -1715,10 +1887,12 @@ def run_story(
             "clips": str(run_dir / "clips"),
             "final_video": str(run_dir / "final_short.mp4"),
             "slack_upload": {"status": slack_upload_status},
+            "google_drive_upload": google_drive_upload_record,
             "warnings": warnings,
         })
 
     if script_only:
+        google_drive_upload_record = {"status": "not_applicable"}
         write_manifest("script_only")
         print(f"Script saved to: {script_path}")
         return StoryRunResult(
@@ -1804,6 +1978,9 @@ def run_story(
             else:
                 slack_upload_status = "uploaded"
 
+    google_drive_upload_record = _attempt_google_drive_upload(
+        profile, final_video, google_drive_uploader, warnings
+    )
     write_manifest("completed")
     if notifier:
         status = "completed" if not warnings else "completed with warnings"
