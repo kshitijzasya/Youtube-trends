@@ -121,15 +121,25 @@ class GeminiClient:
 
     def complete_json(self, prompt: str) -> dict:
         """Call the GenAI SDK in JSON mode with transient-error backoff."""
+        return self._complete_json(prompt)
+
+    def complete_structured_json(self, prompt: str, response_schema) -> dict:
+        """Call Gemini with a provider-enforced JSON response schema."""
+        return self._complete_json(prompt, response_schema=response_schema)
+
+    def _complete_json(self, prompt: str, response_schema=None) -> dict:
         for attempt in range(1, len(RETRY_DELAYS) + 2):
             try:
+                config = {
+                    "response_mime_type": "application/json",
+                    "temperature": self._temperature,
+                }
+                if response_schema is not None:
+                    config["response_schema"] = response_schema
                 response = self._client.models.generate_content(
                     model=self._model,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=self._temperature,
-                    ),
+                    config=types.GenerateContentConfig(**config),
                 )
                 text = response.text
                 if not isinstance(text, str) or not text.strip():
@@ -203,6 +213,27 @@ class FallbackLlm:
                 log.warning("%s failed: %s", client.name, exc)
                 errors.append(str(exc))
         raise LlmError(("all LLM providers failed: " + " | ".join(errors)) if errors else "no LLM configured")
+
+    def complete_structured_json(self, prompt: str, response_schema) -> dict:
+        """Prefer provider-enforced structured output while retaining fallback order."""
+        errors = []
+        for client in self.clients:
+            try:
+                structured_call = getattr(client, "complete_structured_json", None)
+                result = (
+                    structured_call(prompt, response_schema)
+                    if structured_call is not None
+                    else client.complete_json(prompt)
+                )
+                self.last_used = client.name
+                return result
+            except LlmError as exc:
+                log.warning("%s failed: %s", client.name, exc)
+                errors.append(str(exc))
+        raise LlmError(
+            ("all structured LLM providers failed: " + " | ".join(errors))
+            if errors else "no LLM configured"
+        )
 
 
 def build_gemini_llm(

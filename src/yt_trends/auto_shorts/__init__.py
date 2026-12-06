@@ -17,7 +17,6 @@ import threading
 import subprocess
 import time
 import unicodedata
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -34,197 +33,46 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import Error as GoogleApiError
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
+from PIL import Image, ImageOps
 
-from . import slack
-from .llm import FallbackLlm, LlmError, build_gemini_llm
+from .. import slack
+from ..llm import FallbackLlm, LlmError, build_gemini_llm
+from .models import (
+    AutoShortsConfig,
+    AutoShortsError,
+    AutoShortsResult,
+    ChannelProfile,
+    ContinuationStage,
+    GeneratedTopic,
+    GoogleDriveUploadHook,
+    GoogleDriveUploadError,
+    ImageGenerationError,
+    ImageGenerator,
+    LockedCharacter,
+    ProcessContext,
+    SceneImageGenerationError,
+    SlackNotifier,
+    StoryRunResult,
+    StoryScene,
+    StoryScript,
+    StructuredScene,
+    StructuredStory,
+)
+from .story import (
+    _word_range_for_duration,
+    generate_story,
+    generate_topic,
+    parse_story_script,
+)
+from .prompts import build_scene_prompt, sanitize_pollinations_prompt
+from .assets import (
+    normalize_scene_image as _normalize_scene_image,
+    render_overlay_image,
+    valid_cached_image as _valid_cached_image,
+)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 log = logging.getLogger(__name__)
-
-
-class AutoShortsError(RuntimeError):
-    """Raised when topic generation or configuration fails."""
-
-
-class ImageGenerationError(RuntimeError):
-    """Raised when an image provider cannot return a usable image."""
-
-    def __init__(
-        self, message: str, *, status_code: int | None = None, retryable: bool | None = None
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retryable = (
-            retryable
-            if retryable is not None
-            else status_code is None or status_code == 429 or status_code >= 500
-        )
-
-
-class SceneImageGenerationError(AutoShortsError):
-    """Raised when one or more requested scene images are unusable."""
-
-    def __init__(self, failures: list[tuple[int, str, str]]) -> None:
-        self.failures = tuple(failures)
-        details = "; ".join(
-            f"scene {index} ({beat}): {message}" for index, beat, message in failures
-        )
-        super().__init__(f"scene image generation failed: {details}")
-
-
-class GoogleDriveUploadError(AutoShortsError):
-    """Raised by an optional Google Drive upload adapter."""
-
-
-@dataclass(frozen=True)
-class ChannelProfile:
-    """Independent creative, voice, notification, and storage settings for one channel."""
-
-    name: str
-    niche: str
-    story_style: str
-    character_style_anchor: str
-    output_dir: Path
-    gemini_model: str = "gemini-4-hydrogen"
-    image_model: str = "flux"
-    audio_voice: str = "nova"
-    audio_model: str = "openai/tts-1"
-    max_images_per_run: int = 4
-    elevenlabs_voice_id: str = ""
-    notifications_enabled: bool = False
-    slack_webhook_env: str | None = None
-    upload: Mapping[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class AutoShortsConfig:
-    enabled: bool = True
-    cron: str = "0 4 * * *"
-    timezone: str = "Asia/Kolkata"
-    notify_topic_first: bool = True
-    max_workers: int = 4
-    output_dir: Path = Path("output/shorts_runs")
-    niche: str = "original short-form stories"
-    gemini_api_key_env: str = "GEMINI_API_KEY"
-    gemini_model: str = "gemini-4-hydrogen"
-    gemini_fallback_models: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
-    topic_model: str = "gemini-4-hydrogen"
-    image_model: str = "gemini-3.5-flash-lite-image"
-    slack_webhook_env: str = "SLACK_WEBHOOK_URL"
-    image_count: int = 3
-    output_path: Path | None = None  # legacy file path; retained for older config files
-    default_channel: str = "default"
-    channels: Mapping[str, ChannelProfile] | None = None
-    elevenlabs_api_key_env: str = "ELEVENLABS_API_KEY"
-    elevenlabs_model: str = "eleven_multilingual_v2"
-    ffmpeg_binary: str = "ffmpeg"
-    ffprobe_binary: str = "ffprobe"
-    video_width: int = 1080
-    video_height: int = 1920
-    fps: int = 30
-    pollinations_base_url: str = "https://gen.pollinations.ai"
-    pollinations_api_key_env: str = "POLLINATIONS_API_KEY"
-    pollinations_image_model: str = "flux"
-    pollinations_audio_model: str = "openai/tts-1"
-    pollinations_audio_voice: str = "nova"
-    max_images_per_run: int = 4
-    request_timeout: int = 120
-
-    @property
-    def schedule_cron(self) -> str:
-        """Backward-compatible alias for the earlier schedule_cron setting."""
-        return self.cron
-
-
-@dataclass(frozen=True)
-class GeneratedTopic:
-    topic: str
-    image_prompt: str
-
-
-@dataclass(frozen=True)
-class StoryScene:
-    beat: str
-    narration: str
-    overlay_text: str
-    scene_prompt: str
-
-    @property
-    def caption_text(self) -> str:
-        return self.overlay_text
-
-    @property
-    def visual_prompt(self) -> str:
-        return self.scene_prompt
-
-
-@dataclass(frozen=True)
-class StoryScript:
-    title: str
-    scenes: tuple[StoryScene, ...]
-
-
-@dataclass(frozen=True)
-class ProcessContext:
-    """Inputs available to optional downstream media/assembly stages."""
-
-    run_id: str
-    timestamp: str
-    topic: GeneratedTopic
-    image_paths: tuple[Path, ...]
-    warnings: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class AutoShortsResult:
-    run_id: str
-    topic: GeneratedTopic
-    image_paths: tuple[Path, ...]
-    manifest_path: Path | None
-    warnings: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class StoryRunResult:
-    run_id: str
-    channel: str
-    story: StoryScript
-    run_dir: Path
-    video_path: Path | None
-    voiceover_path: Path | None
-    manifest_path: Path
-    warnings: tuple[str, ...]
-
-
-class ImageGenerator(Protocol):
-    """Provider boundary for Gemini or a future image-generation service."""
-
-    def generate(self, prompt: str, output_path: Path) -> Path: ...
-
-
-class ContinuationStage(Protocol):
-    """Extension point for script, voiceover, captions, and video assembly."""
-
-    def proceed(self, context: ProcessContext) -> Path: ...
-
-
-class SlackNotifier(Protocol):
-    def send(self, message: str) -> None: ...
-
-
-class GoogleDriveUploadHook(Protocol):
-    """Extension point for an optional Google Drive video uploader."""
-
-    def upload(
-        self,
-        file_path: Path,
-        client_id: str,
-        client_secret: str,
-        refresh_token: str,
-        folder_id: str,
-        filename: str,
-    ) -> str: ...
 
 
 class GoogleDriveUploader:
@@ -702,17 +550,7 @@ def _post_gemini(session: requests.Session, api_key: str, model: str, payload: d
     )
 
 
-def _sanitize_pollinations_prompt(prompt: str, *, max_length: int = 700) -> str:
-    normalized = unicodedata.normalize("NFKC", prompt)
-    safe_chars = []
-    for char in normalized:
-        if unicodedata.category(char).startswith("C"):
-            safe_chars.append(" ")
-        elif char.isalnum() or char in " ,.-'()":
-            safe_chars.append(char)
-        else:
-            safe_chars.append(" ")
-    return " ".join("".join(safe_chars).split())[:max_length].rstrip()
+_sanitize_pollinations_prompt = sanitize_pollinations_prompt
 
 
 def _response_snippet(response: requests.Response, max_length: int = 300) -> str:
@@ -885,26 +723,6 @@ class PollinationsImageGenerator:
         raise ImageGenerationError("Pollinations image generation exhausted retries")
 
 
-def generate_topic(client: FallbackLlm, niche: str) -> GeneratedTopic:
-    """Ask Gemini for one story idea and a concise visual concept."""
-    prompt = (
-        f"Choose exactly one original short-video story idea for this channel niche: {niche}. "
-        "Return a JSON object with two string fields: topic and image_prompt. Make the topic "
-        "specific and story-friendly; image_prompt should describe a visual concept only, with "
-        "no text, watermarks, or speech bubbles."
-    )
-    try:
-        result = client.complete_json(prompt)
-    except LlmError as exc:
-        raise AutoShortsError(f"Gemini topic generation failed: {exc}") from exc
-    topic, image_prompt = result.get("topic"), result.get("image_prompt")
-    if not isinstance(topic, str) or not topic.strip():
-        raise AutoShortsError("Gemini returned an empty topic")
-    if not isinstance(image_prompt, str) or not image_prompt.strip():
-        raise AutoShortsError("Gemini returned an empty image_prompt")
-    return GeneratedTopic(topic.strip(), image_prompt.strip())
-
-
 def select_channel(config: AutoShortsConfig, name: str | None = None) -> ChannelProfile:
     """Resolve the requested channel profile, defaulting to config.default_channel."""
     profiles = config.channels or {}
@@ -929,151 +747,6 @@ def select_channel(config: AutoShortsConfig, name: str | None = None) -> Channel
     raise AutoShortsError(
         f"unknown channel profile {selected!r}; configured profiles: {', '.join(sorted(profiles))}"
     )
-
-
-_STORY_BEATS = ("setup", "rising_tension", "turning_point", "resolution")
-
-
-def parse_story_script(text: str, word_range: tuple[int, int] | None = None) -> StoryScript:
-    """Validate a Gemini story response and ensure every story-arc beat is present."""
-    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip())
-    try:
-        data = json.loads(cleaned)
-        title = data["title"]
-        rows = data["scenes"]
-        if (
-            not isinstance(title, str)
-            or not title.strip()
-            or not isinstance(rows, list)
-            or not all(isinstance(row, dict) for row in rows)
-        ):
-            raise ValueError
-        scenes_list = []
-        for row in rows:
-            beat, narration = row["beat"], row["narration"]
-            caption = row.get("overlay_text", row.get("caption_text"))
-            visual = row.get("scene_prompt", row.get("visual_prompt"))
-            if not all(isinstance(value, str) for value in (beat, narration, caption, visual)):
-                raise ValueError
-            scenes_list.append(
-                StoryScene(beat, narration.strip(), caption.strip(), visual.strip())
-            )
-        scenes = tuple(scenes_list)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise AutoShortsError(
-            "Gemini returned an invalid story; expected title and structured scenes"
-        ) from None
-    if not 4 <= len(scenes) <= 12:
-        raise AutoShortsError("story must contain between 4 and 12 scenes")
-    if word_range == (45, 55) and len(scenes) != 4:
-        raise AutoShortsError("20-second sample stories must contain exactly four beats")
-    if any(not all((scene.narration, scene.caption_text, scene.visual_prompt)) for scene in scenes):
-        raise AutoShortsError("every story scene needs narration, caption_text, and visual_prompt")
-    if word_range == (45, 55) and any(
-        len(scene.caption_text.split()) > 8 for scene in scenes
-    ):
-        raise AutoShortsError("20-second sample captions must contain no more than eight words")
-    beat_positions = []
-    for scene in scenes:
-        if scene.beat not in _STORY_BEATS:
-            raise AutoShortsError(f"unknown story beat: {scene.beat!r}")
-        beat_positions.append(_STORY_BEATS.index(scene.beat))
-    if (
-        not all(beat in beat_positions for beat in range(len(_STORY_BEATS)))
-        or beat_positions != sorted(beat_positions)
-    ):
-        raise AutoShortsError("story scenes must cover setup, rising_tension, turning_point, resolution in order")
-    if word_range:
-        narration_words = sum(len(scene.narration.split()) for scene in scenes)
-        if not word_range[0] <= narration_words <= word_range[1]:
-            raise AutoShortsError(
-                f"story narration must contain {word_range[0]}-{word_range[1]} words; "
-                f"received {narration_words}"
-            )
-    return StoryScript(title=title.strip(), scenes=scenes)
-
-
-def _word_range_for_duration(max_seconds: int) -> tuple[int, int]:
-    if max_seconds == 20:
-        return (45, 55)
-    return (max(8, round(max_seconds * 2.25)), max(12, round(max_seconds * 2.75)))
-
-
-def generate_story(client: FallbackLlm, profile: ChannelProfile,
-                   topic: str | None = None,
-                   max_seconds: int | None = None,
-                   idea_prompt: str | None = None) -> StoryScript:
-    """Generate and validate the story arc through the shared Gemini JSON client."""
-    topic_request = f"\nSelected story topic: {topic}" if topic else ""
-    idea_request = f"\nGemini-generated visual idea: {idea_prompt}" if idea_prompt else ""
-    timing_request = ""
-    word_range = None
-    if max_seconds:
-        word_range = _word_range_for_duration(max_seconds)
-        timing_request = (
-            f"\nTarget duration: no more than about {max_seconds} seconds. Write "
-            f"{word_range[0]}-{word_range[1]} spoken narration words total. Each on-screen "
-            "caption should be 2-8 words, summarize its own narration beat, and appear in the "
-            "lower safe zone."
-        )
-    comic_request = (
-        "\nMake this a 2D comic story: panel-like composition, expressive line art, bold outlines, "
-        "and a consistent flat-color palette in every scene."
-        if max_seconds == 20 else ""
-    )
-    workplace_arc = ""
-    if profile.name == "story_board":
-        workplace_arc = """
-Story arc for this channel: write an original workplace loyalty and earned-comeback story.
-Setup: establish the employee's reliable contributions and loyalty.
-Rising tension: management dismisses those contributions, takes credit, or ignores a reasonable
-boundary. Keep the conflict believable and focused on work.
-Turning point: a client or workplace deadline exposes the cost of management's choices; the
-employee responds professionally rather than sabotaging anyone.
-Resolution: show a clear reckoning and comeback through recognition, a better role, or a new
-opportunity. Keep the employee's appearance and defining details consistent in every scene.
-Use the same 2D comic-book art direction, line quality, and color palette across all four beats.
-Do not retell any existing video, copy dialogue, or use real people or companies.
-""".strip()
-    prompt = f"""
-Create an original short vertical-video story for a channel in this niche:
-{profile.niche}
-
-Story style:
-{profile.story_style}
-
-Character / visual continuity anchor (repeat its relevant details in every scene_prompt):
-{profile.character_style_anchor}
-{topic_request}
-{idea_request}
-{timing_request}
-{comic_request}
-{workplace_arc}
-
-Return JSON only, in this shape:
-{{
-  "title": "short title",
-  "scenes": [
-    {{"beat":"setup","narration":"spoken words","overlay_text":"short on-screen text","scene_prompt":"scene visual"}},
-    {{"beat":"rising_tension","narration":"...","overlay_text":"...","scene_prompt":"..."}},
-    {{"beat":"turning_point","narration":"...","overlay_text":"...","scene_prompt":"..."}},
-    {{"beat":"resolution","narration":"...","overlay_text":"...","scene_prompt":"..."}}
-  ]
-}}
-
-Write exactly four scenes, one per beat in the order shown. Keep overlay_text concise (no more
-than eight words), readable, and faithful to its own beat's narration in the lower safe zone.
-Make every scene_prompt
-specific to its beat, but repeat the character anchor and art direction verbatim so the main
-character looks consistent in each image. Scene prompts must describe visuals only: no text,
-watermarks, or speech bubbles. Do not write factual claims about real people or current events
-unless supported by the supplied topic.
-""".strip()
-    try:
-        data = client.complete_json(prompt)
-    except LlmError as exc:
-        raise AutoShortsError(f"Gemini story generation failed: {exc}") from exc
-    return parse_story_script(json.dumps(data), word_range=word_range)
 
 
 class VoiceoverGenerator(Protocol):
@@ -1108,93 +781,13 @@ class ElevenLabsVoiceoverGenerator:
         return output_path
 
 
-def _load_overlay_font(size: int) -> ImageFont.ImageFont:
-    try:
-        return ImageFont.truetype("DejaVuSans-Bold.ttf", size=size)
-    except OSError:
-        return ImageFont.load_default(size=size)
-
-
-def _wrap_overlay_text(text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
-    lines: list[str] = []
-    current = ""
-    for word in text.split():
-        candidate = f"{current} {word}".strip()
-        if current and font.getlength(candidate) > max_width:
-            lines.append(current)
-            current = word
-        else:
-            current = candidate
-    if current:
-        lines.append(current)
-    return lines
-
-
-def render_overlay_image(source_path: Path, overlay_text: str, output_path: Path,
-                         width: int, height: int) -> Path:
-    """Fit a scene to 9:16 and paint readable, high-contrast text using Pillow."""
-    try:
-        with Image.open(source_path) as source:
-            image = ImageOps.fit(
-                source.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS
-            ).convert("RGBA")
-    except (OSError, ValueError) as exc:
-        raise AutoShortsError(f"cannot load scene image {source_path}: {exc}") from exc
-
-    font_size = max(42, width // 16)
-    font = _load_overlay_font(font_size)
-    margin = max(36, width // 16)
-    lines = _wrap_overlay_text(overlay_text, font, width - 2 * margin)[:4] or [" "]
-    line_height = int(font_size * 1.25)
-    padding = max(28, width // 28)
-    box_height = len(lines) * line_height + 2 * padding
-    bottom_safe_zone = max(180, height // 8)
-    top = height - box_height - bottom_safe_zone
-
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    draw.rounded_rectangle(
-        (margin // 2, top, width - margin // 2, top + box_height),
-        radius=max(16, width // 50),
-        fill=(4, 12, 22, 205),
-    )
-    text_top = top + padding
-    for line in lines:
-        text_width = font.getlength(line)
-        draw.text(
-            ((width - text_width) / 2, text_top),
-            line,
-            font=font,
-            fill=(255, 255, 255, 255),
-            stroke_width=max(2, font_size // 18),
-            stroke_fill=(0, 0, 0, 255),
-        )
-        text_top += line_height
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    Image.alpha_composite(image, overlay).convert("RGB").save(
-        output_path, format="PNG", optimize=True
-    )
-    return output_path
-
-
-def _scene_prompt(profile: ChannelProfile, scene: StoryScene, comic_style: bool = False) -> str:
-    details = _sanitize_pollinations_prompt(scene.visual_prompt, max_length=280)
-    style = _sanitize_pollinations_prompt(profile.story_style, max_length=140)
-    character = _sanitize_pollinations_prompt(
-        profile.character_style_anchor, max_length=180
-    )
-    parts = [
-        f"Scene: {details}",
-        f"Visual style: {style}",
-        f"Character continuity: {character}",
-    ]
-    if comic_style or profile.name == "story_board":
-        parts.append(
-            "2D comic panel art style, clean expressive line art, bold outlines, flat cel colors"
-        )
-    parts.append("Portrait composition, no text, no watermark")
-    return _sanitize_pollinations_prompt(" ".join(parts))
+def _scene_prompt(
+    profile: ChannelProfile,
+    scene: StoryScene,
+    comic_style: bool = False,
+    story: StoryScript | None = None,
+) -> str:
+    return build_scene_prompt(profile, scene, comic_style, story)
 
 
 def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_dir: Path,
@@ -1219,6 +812,7 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
     for index in selected:
         image_path = output_dir / f"scene_{index:02d}.png"
         if _valid_cached_image(image_path):
+            _normalize_scene_image(image_path, width, height)
             paths[index] = image_path
             continue
         pending[index] = image_path
@@ -1228,7 +822,9 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
         futures = {
             executor.submit(
                 generator.generate,
-                _scene_prompt(profile, story.scenes[index - 1], comic_style),
+                _scene_prompt(
+                    profile, story.scenes[index - 1], comic_style, story=story
+                ),
                 pending[index],
             ): index
             for index in pending
@@ -1240,6 +836,11 @@ def generate_scene_images(story: StoryScript, profile: ChannelProfile, output_di
                 if not _valid_cached_image(image_path):
                     raise ImageGenerationError(
                         f"scene {index} image is empty, flat, or invalid"
+                    )
+                _normalize_scene_image(image_path, width, height)
+                if not _valid_cached_image(image_path):
+                    raise ImageGenerationError(
+                        f"scene {index} image is invalid after normalization"
                     )
                 paths[index] = image_path
             except Exception as exc:
@@ -1431,13 +1032,39 @@ def _run_cached_media_command(command: list[str], output_path: Path,
 def _story_payload(story: StoryScript, requested_topic: str | None = None,
                    max_seconds: int | None = None, selected_topic: str | None = None,
                    idea_prompt: str | None = None) -> dict[str, Any]:
-    return {
+    payload = {
         "title": story.title,
         "requested_topic": requested_topic,
         "selected_topic": selected_topic,
         "idea_prompt": idea_prompt,
         "max_seconds": max_seconds,
-        "scenes": [
+    }
+    if story.characters:
+        payload.update({
+            "premise": story.premise,
+            "setting": story.setting,
+            "art_style": story.art_style,
+            "characters": [
+                character.model_dump()
+                if hasattr(character, "model_dump")
+                else character
+                for character in story.characters
+            ],
+            "scenes": [
+                {
+                    "scene_number": scene.scene_number,
+                    "stage": scene.stage,
+                    "narration": scene.narration,
+                    "caption": scene.caption_text,
+                    "characters_present": list(scene.characters_present),
+                    "camera_framing": scene.camera_framing,
+                    "scene_action_and_lighting": scene.scene_action_and_lighting,
+                }
+                for scene in story.scenes
+            ],
+        })
+    else:
+        payload["scenes"] = [
             {
                 "beat": scene.beat,
                 "narration": scene.narration,
@@ -1445,13 +1072,21 @@ def _story_payload(story: StoryScript, requested_topic: str | None = None,
                 "scene_prompt": scene.scene_prompt,
             }
             for scene in story.scenes
-        ],
-    }
+        ]
+    return payload
 
 
-def _read_cached_story(path: Path, word_range: tuple[int, int] | None = None) -> StoryScript:
+def _read_cached_story(
+    path: Path,
+    word_range: tuple[int, int] | None = None,
+    expected_scene_range: tuple[int, int] | None = None,
+) -> StoryScript:
     try:
-        return parse_story_script(path.read_text(encoding="utf-8"), word_range=word_range)
+        return parse_story_script(
+            path.read_text(encoding="utf-8"),
+            word_range=word_range,
+            expected_scene_range=expected_scene_range,
+        )
     except OSError as exc:
         raise AutoShortsError(f"cannot read cached story {path}: {exc}") from exc
 
@@ -1571,21 +1206,6 @@ def _clear_active_run(profile: ChannelProfile, run_id: str) -> None:
         raise AutoShortsError(f"invalid channel cache pointer: {active_path}") from None
     if isinstance(active, dict) and active.get("run_id") == run_id:
         active_path.unlink(missing_ok=True)
-
-
-def _valid_cached_image(path: Path) -> bool:
-    try:
-        if not path.is_file() or path.stat().st_size <= 0:
-            return False
-        with Image.open(path) as image:
-            image.verify()
-        with Image.open(path) as image:
-            if image.width <= 0 or image.height <= 0:
-                return False
-            stats = ImageStat.Stat(image.convert("RGB"))
-            return max(stats.stddev, default=0.0) > 2.0
-    except (OSError, ValueError, ZeroDivisionError):
-        return False
 
 
 def _attempt_google_drive_upload(
@@ -1900,7 +1520,8 @@ def run_story(
 
     if script_path.is_file() and not force:
         story = _read_cached_story(
-            script_path, word_range=_word_range_for_duration(max_seconds) if max_seconds else None
+            script_path,
+            word_range=_word_range_for_duration(max_seconds) if max_seconds else None,
         )
         cached_topic, cached_idea = _read_cached_idea(script_path)
         selected_topic = topic or cached_topic or selected_topic or story.title
@@ -2123,7 +1744,7 @@ def run_story(
         image_paths, image_warnings = generate_scene_images(
             story, profile, run_dir / "images", generator,
             config.video_width, config.video_height, config.max_workers,
-            max_images=profile.max_images_per_run,
+            max_images=len(story.scenes),
             comic_style=max_seconds == 20,
         )
     except SceneImageGenerationError as exc:
@@ -2207,14 +1828,16 @@ def run_story(
 
     beat_durations = [
         {
+            "scene_number": scene.scene_number or index,
             "beat": scene.beat,
+            "stage": scene.stage,
             "duration_seconds": round(duration, 6),
             "image": str(image_path),
             "overlay": str(overlay_path),
         }
-        for scene, duration, image_path, overlay_path in zip(
+        for index, (scene, duration, image_path, overlay_path) in enumerate(zip(
             story.scenes, durations, image_paths, overlay_paths
-        )
+        ), 1)
     ]
     render_validation.update({
         "status": "passed",
@@ -2423,7 +2046,7 @@ def main(argv: list[str] | None = None) -> int:
     duration_group = parser.add_mutually_exclusive_group()
     duration_group.add_argument(
         "--sample-20s", action="store_true",
-        help="make a 20-second, 45-55-word, four-beat 2D comic sample",
+        help="make a 20-second, 45-55-word, 3-4-scene 2D comic sample",
     )
     duration_group.add_argument(
         "--max-seconds", type=int,

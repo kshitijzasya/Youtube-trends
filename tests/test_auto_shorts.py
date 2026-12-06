@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -74,8 +75,10 @@ class FakeGeminiModels:
             self.on_call(contents)
         if "Choose exactly one original short-video story idea" in contents:
             text = text_response().json()["candidates"][0]["content"]["parts"][0]["text"]
-        elif "45-55 spoken narration words total" in contents:
-            text = sample_story_response().json()["choices"][0]["message"]["content"]
+        elif "Generate exactly 3 or 4 scenes" in contents:
+            text = structured_story_response(sample=True)
+        elif "Generate 10 to 14 scenes" in contents:
+            text = structured_story_response()
         else:
             text = story_response().json()["choices"][0]["message"]["content"]
         return SimpleNamespace(text=text)
@@ -139,6 +142,47 @@ def sample_story_response():
             "title": "The Moonlit Map", "scenes": scenes,
         })}}]}
     )
+
+
+def structured_story_response(sample=False):
+    characters = [
+        {"name": "Nia", "description": "A meticulous analyst with short curls and a teal blazer."},
+        {"name": "Mara", "description": "A project manager with silver glasses and a navy suit."},
+        {"name": "Dev", "description": "A client liaison with a mustard tie and a calm expression."},
+    ]
+    stages = (
+        ["earned_value", "conflict", "hidden_proof", "reversal_payoff"]
+        if sample
+        else [
+            "earned_value", "earned_value", "conflict", "conflict", "hidden_proof",
+            "hidden_proof", "client_fallout", "reversal", "reversal", "payoff",
+        ]
+    )
+    scenes = []
+    for index, stage in enumerate(stages, 1):
+        scenes.append({
+            "scene_number": index,
+            "stage": stage,
+            "narration": (
+                f"Nia presents the documented result. Mara says the client deserves the truth."
+                if sample else f"Nia presents documented work. Mara says the client deserves truth."
+            ),
+            "caption": f"Proof appears {index}",
+            "characters_present": ["Nia", "Mara"] if index % 2 else ["Nia", "Dev"],
+            "camera_framing": "Static medium-wide two-character shot",
+            "scene_action_and_lighting": (
+                "Nia points to signed project records while Mara reacts beside a meeting-room "
+                "table, glass office walls, coworkers and warm overhead lighting."
+            ),
+        })
+    return json.dumps({
+        "title": "The Quiet Signal",
+        "premise": "A loyal analyst proves her work after an unfair dismissal.",
+        "setting": "A glass-walled office and client meeting room.",
+        "art_style": "Consistent 2D comic art with bold outlines and cel colors.",
+        "characters": characters,
+        "scenes": scenes,
+    })
 
 
 def save_patterned_image(path, size=(108, 192)):
@@ -692,7 +736,7 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
     def fake_render(images, story, durations, voiceover, output, run_dir, config,
                     audio_duration=None, max_seconds=None):
         events.append("render")
-        assert len(images) == 4
+        assert len(images) == 10
         assert sum(durations) == pytest.approx(12.0)
         assert output.parent.parent == tmp_path / "new_channel" / "runs"
         output.write_bytes(b"video")
@@ -711,18 +755,24 @@ def test_run_story_notifies_before_parallel_images_and_keeps_channel_assets_isol
     )
 
     assert events.index("gemini-topic") < events.index("slack") < events.index("image")
-    assert events.count("image") == 4
+    assert events.count("image") == 10
     assert events.index("voiceover") < events.index("render")
     assert result.channel == "new_channel"
     assert result.video_path and result.video_path.is_file()
     assert result.manifest_path.is_file()
     assert result.manifest_path.parent.parent == tmp_path / "new_channel" / "runs"
     assert "*Topic:* F-35 production deal" in notifier.messages[0]
+    scene_images = sorted((result.run_dir / "images").glob("scene_*.png"))
+    assert len(scene_images) == 10
+    for path in scene_images:
+        with Image.open(path) as image:
+            assert image.size == (1080, 1920)
     manifest = json.loads(result.manifest_path.read_text())
     assert manifest["render_validation"]["status"] == "passed"
     assert manifest["render_validation"]["scene_images_valid"] is True
     assert [beat["beat"] for beat in manifest["beat_durations"]] == [
-        "setup", "rising_tension", "turning_point", "resolution",
+        "setup", "setup", "rising_tension", "rising_tension", "turning_point",
+        "turning_point", "turning_point", "resolution", "resolution", "resolution",
     ]
     assert manifest["output_metadata"]["width"] == 1080
     assert manifest["output_metadata"]["height"] == 1920
@@ -773,12 +823,12 @@ def test_run_story_aborts_on_scene_failure_and_notifies_slack(tmp_path, monkeypa
     run_dir = next((tmp_path / "new_channel" / "runs").iterdir())
     manifest = json.loads((run_dir / "manifest.json").read_text())
 
-    assert len(image_calls) == 4
-    assert events.count("image") == 4
+    assert len(image_calls) == 10
+    assert events.count("image") == 10
     assert "voiceover" not in events
     assert "render" not in events
     assert manifest["status"] == "failed"
-    assert len(manifest["scene_failures"]) == 4
+    assert len(manifest["scene_failures"]) == 10
     assert slack_session.calls[0][0].endswith("/chat.postMessage")
     message = slack_session.calls[0][1]["json"]["text"]
     assert "*Channel:* new_channel" in message
@@ -1137,7 +1187,7 @@ def test_failed_audio_retry_reuses_script_and_scene_images(tmp_path, monkeypatch
             session=first_session,
             image_generator=CachedImages(),
         )
-    assert len(image_calls) == 4
+    assert len(image_calls) == 10
     channel_output = profile.channels["new_channel"].output_dir
     assert (channel_output / ".active-run.json").is_file()
 
@@ -1159,7 +1209,7 @@ def test_failed_audio_retry_reuses_script_and_scene_images(tmp_path, monkeypatch
     )
 
     assert result.video_path and result.video_path.read_bytes() == b"finished-video"
-    assert len(image_calls) == 4
+    assert len(image_calls) == 10
     assert second_session.calls == []
     assert len(second_session.get_calls) == 1
     assert not (channel_output / ".active-run.json").exists()
@@ -1195,21 +1245,49 @@ def test_story_board_generation_prompt_uses_workplace_comeback_arc():
 
         def complete_json(self, prompt):
             self.prompt = prompt
-            return json.loads(story_response().json()["choices"][0]["message"]["content"])
+            return json.loads(structured_story_response())
+
+        def complete_structured_json(self, prompt, response_schema):
+            self.prompt = prompt
+            self.response_schema = response_schema
+            return json.loads(structured_story_response())
 
     client = PromptClient()
     auto_shorts.generate_story(client, profile, topic="A loyal employee")
 
     for phrase in (
-        "workplace loyalty and earned-comeback story",
-        "reliable contributions and loyalty",
-        "reasonable boundary",
-        "client or workplace deadline",
-        "clear reckoning and comeback",
-        "Do not retell any existing video",
+        "earned_value",
+        "unfair dismissal",
+        "hidden_proof",
+        "client_fallout",
+        "decisive comeback",
+        "one short, original line of dialogue",
+        "static medium-wide or two-character composition",
+        "office layout or meeting-room details",
+        "locked character descriptions",
+        "do not copy any existing video's plot",
     ):
         assert phrase in " ".join(client.prompt.split())
     assert "Nia" in profile.character_style_anchor
+    assert client.response_schema is auto_shorts.StructuredStory
+
+
+def test_structured_scene_prompt_uses_locked_characters_and_static_environment():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profile = select_channel(config, "story_board")
+    story = parse_story_script(structured_story_response())
+
+    prompt = auto_shorts._scene_prompt(
+        profile, story.scenes[0], story=story
+    )
+
+    assert "glass-walled office and client meeting room" in prompt
+    assert "Nia" in prompt
+    assert "short curls and a teal blazer" in prompt
+    assert "static medium-wide two-character shot" in prompt.casefold()
+    assert "meeting-room table" in prompt
+    assert "2d comic panel art style" in prompt.casefold()
+    assert not re.search(r"\b(blur|zoom|pan)\b", prompt.casefold())
 
 
 def test_scene_prompt_removes_problematic_characters_and_keeps_style_anchor():
@@ -1224,6 +1302,15 @@ def test_scene_prompt_removes_problematic_characters_and_keeps_style_anchor():
     assert "#" not in prompt
     assert "Nia" in prompt
     assert "2D comic panel art style" in prompt
+    for phrase in (
+        "medium wide two character shot",
+        "employee and coworker",
+        "full office layout",
+        "meeting room",
+        "relevant props",
+        "lighting and mood",
+    ):
+        assert phrase in prompt.lower()
 
 
 def test_slack_file_uploader_uses_external_upload_flow(tmp_path):
@@ -1703,10 +1790,12 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
     )
 
     prompt = fake_gemini_sdk.models.calls[-1]["contents"]
+    config = fake_gemini_sdk.models.calls[-1]["config"]
     assert "45-55 spoken narration words total" in prompt
     assert "Each on-screen caption should be 2-8 words" in prompt
     assert "summarize its own narration beat" in prompt
     assert "2D comic story" in prompt
+    assert config.response_schema is auto_shorts.StructuredStory
     assert len(image_calls) == 4
     assert all("2D comic panel" in image_prompt for image_prompt in image_calls)
     assert render_args == {"duration": 20.0, "measured": 22.0, "max_seconds": 20}
