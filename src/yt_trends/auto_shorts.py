@@ -1531,11 +1531,12 @@ def run_story(
 
     run_dir.mkdir(parents=True, exist_ok=True)
     if not run_metadata_path.exists():
-        _write_json(run_metadata_path, {
+        metadata = {
             "run_id": run_id, "timestamp": timestamp, "channel": profile.name,
             "requested_topic": topic, "max_seconds": max_seconds,
             "profile_fingerprint": fingerprint,
-        })
+        }
+        _write_json(run_metadata_path, metadata)
 
     script_path = run_dir / "script.json"
     manifest_path = run_dir / "manifest.json"

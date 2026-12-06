@@ -242,8 +242,8 @@ def test_run_generates_one_topic_and_saves_gemini_image(
     assert saved_path.read_bytes() == image
     assert "Topic: F-35 production deal" in capsys.readouterr().out
     assert len(session.calls) == 1
-    assert mock_gemini_sdk.models.calls[0]["model"] == "gemini-4-hydrogen"
-    assert "Choose exactly one original" in mock_gemini_sdk.models.calls[0]["contents"]
+    assert fake_gemini_sdk.models.calls[0]["model"] == "gemini-4-hydrogen"
+    assert "Choose exactly one original" in fake_gemini_sdk.models.calls[0]["contents"]
     assert result.manifest_path.exists()
 
 

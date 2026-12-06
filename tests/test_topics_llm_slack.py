@@ -1,6 +1,7 @@
 """Topic clustering/enrichment, LLM plumbing and Slack formatting."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -143,7 +144,8 @@ def test_fallback_uses_next_provider():
         FallbackLlm([FakeLlm(LlmError("x"))]).complete_json("p")
 
 
-def test_build_llm_respects_keys_and_order():
+def test_build_llm_respects_keys_and_order(monkeypatch):
+    monkeypatch.setattr("yt_trends.llm.genai.Client", lambda api_key: FakeGenAIClient())
     assert build_llm(LlmConfig(), Secrets("yt"), FakeSession()) is None
     config = LlmConfig(providers=("groq", "gemini"), gemini_model="g-main",
                        gemini_fallback_models=("g-backup", "g-main"))  # duplicate ignored
@@ -153,7 +155,33 @@ def test_build_llm_respects_keys_and_order():
     assert [c.name for c in only_gemini.clients] == ["gemini:g-main", "gemini:g-backup"]
 
 
-GEMINI_OK = {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+class FakeGenAIError(Exception):
+    def __init__(self, code, headers=None):
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.response = SimpleNamespace(headers=headers or {})
+
+
+class FakeGenAIModels:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class FakeGenAIClient:
+    def __init__(self, *responses):
+        self.models = FakeGenAIModels(*responses)
+
+
+def sdk_response(text='{"ok": true}'):
+    return SimpleNamespace(text=text)
 
 
 @pytest.fixture
@@ -165,57 +193,65 @@ def no_sleep(monkeypatch):
 
 
 def test_overload_is_retried_then_succeeds(no_sleep):
-    session = FakeSession(FakeResponse(503, text="overloaded"), FakeResponse(503, text="overloaded"),
-                          FakeResponse(payload=GEMINI_OK))
-    assert GeminiClient("k", "m", 0.4, session).complete_json("p") == {"ok": True}
+    client = FakeGenAIClient(
+        FakeGenAIError(503), FakeGenAIError(503), sdk_response()
+    )
+    assert GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p") == {"ok": True}
     assert no_sleep == [5, 15]
 
 
 def test_gives_up_after_three_attempts(no_sleep):
-    session = FakeSession(*[FakeResponse(503, text="overloaded")] * 3)
+    client = FakeGenAIClient(*[FakeGenAIError(503) for _ in range(3)])
     with pytest.raises(LlmError, match=r"HTTP 503.*after 3 attempts"):
-        GeminiClient("k", "m", 0.4, session).complete_json("p")
-    assert len(session.requests) == 3
+        GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p")
+    assert len(client.models.calls) == 3
 
 
 def test_client_errors_are_not_retried(no_sleep):
-    session = FakeSession(FakeResponse(400, text="bad request"))
+    client = FakeGenAIClient(FakeGenAIError(400))
     with pytest.raises(LlmError, match="HTTP 400"):
-        GeminiClient("k", "m", 0.4, session).complete_json("p")
+        GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p")
     assert no_sleep == []
 
 
 def test_retry_after_header_is_respected_and_capped(no_sleep):
-    slow = FakeResponse(429, text="rate limited")
-    slow.headers = {"Retry-After": "999"}
-    session = FakeSession(slow, FakeResponse(payload=GEMINI_OK))
-    GeminiClient("k", "m", 0.4, session).complete_json("p")
+    client = FakeGenAIClient(
+        FakeGenAIError(429, {"Retry-After": "999"}), sdk_response()
+    )
+    GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p")
     assert no_sleep == [60]
 
 
 def test_network_blip_is_retried(no_sleep):
     import requests
-    session = FakeSession(requests.ConnectionError("reset"), FakeResponse(payload=GEMINI_OK))
-    assert GeminiClient("k", "m", 0.4, session).complete_json("p") == {"ok": True}
+    client = FakeGenAIClient(requests.ConnectionError("reset"), sdk_response())
+    assert GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p") == {"ok": True}
 
 
 def test_fallback_records_which_model_answered(no_sleep):
-    main = GeminiClient("k", "main", 0.4, FakeSession(*[FakeResponse(503, text="busy")] * 3))
-    backup = GeminiClient("k", "backup", 0.4, FakeSession(FakeResponse(payload=GEMINI_OK)))
+    main = GeminiClient(
+        "k", "main", 0.4,
+        sdk_client=FakeGenAIClient(*[FakeGenAIError(503) for _ in range(3)]),
+    )
+    backup = GeminiClient("k", "backup", 0.4, sdk_client=FakeGenAIClient(sdk_response()))
     chain = FallbackLlm([main, backup])
     assert chain.complete_json("p") == {"ok": True}
     assert chain.last_used == "gemini:backup"
 
 
-def test_gemini_sends_key_in_header_not_url():
-    body = {"candidates": [{"content": {"parts": [{"text": '{"topics": []}'}]}}]}
-    session = FakeSession(FakeResponse(payload=body))
-    client = GeminiClient("SECRET", "m", 0.4, session)
+def test_gemini_passes_key_to_sdk_without_prompt_leak(monkeypatch):
+    created = []
+    sdk = FakeGenAIClient(sdk_response('{"topics": []}'))
 
-    assert client.complete_json("hi") == {"topics": []}
-    method, url, kwargs = session.requests[0]
-    assert "SECRET" not in url
-    assert kwargs["headers"]["x-goog-api-key"] == "SECRET"
+    def fake_client(api_key):
+        created.append(api_key)
+        return sdk
+
+    monkeypatch.setattr("yt_trends.llm.genai.Client", fake_client)
+    assert GeminiClient("SECRET", "m", 0.4).complete_json("hi") == {"topics": []}
+    assert created == ["SECRET"]
+    assert sdk.models.calls[0]["contents"] == "hi"
+    assert "SECRET" not in sdk.models.calls[0]["contents"]
 
 
 # --- slack ------------------------------------------------------------------
