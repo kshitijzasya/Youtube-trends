@@ -16,6 +16,7 @@ import shutil
 import sys
 import threading
 import subprocess
+import tempfile
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -74,6 +75,57 @@ from .assets import (
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 log = logging.getLogger(__name__)
+
+
+def output_dir_candidates(
+    configured_dir: str | Path, *, channel: str | None = None
+) -> tuple[Path, ...]:
+    """Return configured output and temporary fallback locations in preference order."""
+    override = (
+        os.environ.get("AUTO_SHORTS_OUTPUT_DIR", "").strip()
+        or os.environ.get("OUTPUT_DIR", "").strip()
+    )
+    channel_dir = ""
+    if channel:
+        channel_dir = re.sub(r"[^A-Za-z0-9._-]+", "_", channel).strip("._") or "default"
+    primary = Path(override).expanduser() if override else Path(configured_dir).expanduser()
+    if override and channel_dir:
+        primary /= channel_dir
+    fallback = Path(tempfile.gettempdir()) / "auto_shorts_output"
+    if channel_dir:
+        fallback /= channel_dir
+    return (primary,) if primary == fallback else (primary, fallback)
+
+
+def _ensure_writable_output_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=path):
+        pass
+
+
+def resolve_output_dir(
+    configured_dir: str | Path, *, channel: str | None = None
+) -> Path:
+    """Create and verify the preferred output directory, falling back to temporary storage."""
+    candidates = output_dir_candidates(configured_dir, channel=channel)
+    for index, candidate in enumerate(candidates):
+        try:
+            _ensure_writable_output_dir(candidate)
+            if channel:
+                _ensure_writable_output_dir(candidate / "runs")
+            if index:
+                log.warning(
+                    "Output directory %s is not writable; using temporary directory %s",
+                    candidates[0],
+                    candidate,
+                )
+            return candidate
+        except PermissionError as exc:
+            if index == len(candidates) - 1:
+                raise AutoShortsError(
+                    f"cannot create a writable output directory at {candidate}: {exc}"
+                ) from exc
+    raise AutoShortsError("cannot resolve a writable output directory")
 
 
 class GoogleDriveUploader:
@@ -1396,6 +1448,7 @@ def run_story(
     dry_run: bool = False,
     script_only: bool = False,
     max_seconds: int | None = None,
+    idea_prompt: str | None = None,
 ) -> StoryRunResult | None:
     """Generate a cached Pollinations story and assemble an isolated vertical short."""
     if not config.enabled and not force:
@@ -1434,6 +1487,10 @@ def run_story(
         )
         return None
 
+    profile = replace(
+        profile,
+        output_dir=resolve_output_dir(profile.output_dir, channel=profile.name),
+    )
     session = session or requests.Session()
     provider = None
     if not script_only:
@@ -1518,7 +1575,9 @@ def run_story(
 
     script_cached = script_path.is_file() and not force
     selected_topic = topic or metadata.get("selected_topic")
-    idea_prompt = metadata.get("idea_prompt")
+    idea_prompt = (
+        idea_prompt if idea_prompt is not None else metadata.get("idea_prompt")
+    )
     topic_notification_sent = False
 
     def notify_selected_topic() -> None:
@@ -1716,19 +1775,23 @@ def run_story(
         slack_upload_status = "not_attempted"
         render_validation.update({"status": "failed", "scene_images_valid": False})
         write_manifest("failed")
-        if slack_bot_client:
+        if slack_bot_client or notifier:
             failed_beats = "\n".join(
                 f"• Scene {index} ({slack.esc(beat)}): {slack.esc(message)}"
                 for index, beat, message in exc.failures
             )
             try:
-                slack_bot_client.send_message(
+                failure_message = (
                     f":x: auto_shorts aborted during scene generation\n"
                     f"*Channel:* {slack.esc(profile.name)}\n"
                     f"*Run:* `{slack.esc(run_id)}`\n"
                     f"*Topic:* {slack.esc(story.title)}\n"
                     f"*Failed beats:*\n{failed_beats}"
                 )
+                if slack_bot_client:
+                    slack_bot_client.send_message(failure_message)
+                else:
+                    notifier.send(failure_message)
             except Exception as notify_exc:
                 warnings.append(f"Slack scene-failure notification failed: {notify_exc}")
                 write_manifest("failed")
@@ -1998,6 +2061,7 @@ def run(config: AutoShortsConfig, session: requests.Session | None = None,
     if not config.enabled and not force:
         log.info("auto_shorts is disabled in config.yaml; exiting without calling media APIs")
         return None
+    config = replace(config, output_dir=resolve_output_dir(config.output_dir))
     api_key = os.environ.get(config.gemini_api_key_env, "").strip()
     if not api_key:
         raise AutoShortsError(f"{config.gemini_api_key_env} is not set")

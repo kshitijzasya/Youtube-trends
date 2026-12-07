@@ -260,6 +260,29 @@ skipped with a warning and video generation still completes. Otherwise, each com
 uploaded directly through the Google Drive API as
 `<channel>_<run_id>_final_short.mp4`; its status and file ID are recorded in `manifest.json`.
 
+### Local Story Board web UI
+
+The optional FastAPI UI generates videos only for the `story_board` profile. Set `UI_PATH_SLUG` to
+exactly 12 URL-safe characters, and set `GEMINI_API_KEY` and `POLLINATIONS_API_KEY` in `.env`. For
+example, generate a slug with
+`python -c "import secrets; print(secrets.token_urlsafe(9))"`. Then run from the repository root:
+
+```bash
+PYTHONPATH=src uvicorn yt_trends.ui_app:app --host localhost --port 8000
+```
+
+Open `http://localhost:8000/<UI_PATH_SLUG>` and submit a story outline with an optional JPEG, PNG, or
+WebP reference image. The root and wrong UI paths return 404. The slug
+protects only the HTML page: `POST /generate` and `GET /videos/{run_id}` are direct, unauthenticated
+endpoints. Bind to localhost or protect the service at a trusted network layer; do not expose these
+generation endpoints publicly, since callers can consume API quota. Pillow validates the reference
+image locally; Gemini uses it only to create visual text guidance, while Pollinations generates the
+video media. Completed videos are available from the page's download link and remain in the
+`story_board` run directory. To choose a writable output base, set `AUTO_SHORTS_OUTPUT_DIR` (or
+`OUTPUT_DIR`); channel output is placed beneath `<base>/<channel>`. Otherwise the configured output
+directory is used, with inaccessible paths falling back to a directory under the system temporary
+directory (for example, `/tmp/auto_shorts_output/story_board`).
+
 Pollinations scene images are retried when appropriate and validated with Pillow. If any beat
 still has a missing, corrupt, empty, or flat image, the run is marked failed before voiceover or
 FFmpeg assembly. When `SLACK_BOT_TOKEN` and `SLACK_CHANNEL_ID` are configured, the generator
@@ -278,7 +301,8 @@ src/yt_trends/
   __main__.py            CLI: --dry-run, --niche NAME, --config, --log-level
   pipeline.py            one niche end to end
   state.py               atomic JSON snapshots, channel baselines, handles, and reports
-  auto_shorts.py         standalone Pollinations story-to-video generator (not daily pipeline)
+  auto_shorts/           standalone Pollinations story-to-video generator
+  ui_app.py              secret-path Story Board web UI
   youtube.py             YouTube Data API client (quota accounting, no key in errors)
   discovery.py           YouTube autocomplete (unofficial endpoint, fail-soft)
   scoring.py             video + topic scoring (pure functions)

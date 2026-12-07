@@ -397,6 +397,97 @@ def test_disabled_cli_exits_cleanly_without_api_key(tmp_path, monkeypatch):
     assert main(["--config", str(config_path)]) == 0
 
 
+@pytest.mark.parametrize("failure_point", ["mkdir", "write"])
+def test_output_directory_falls_back_to_temporary_storage(
+    tmp_path, monkeypatch, failure_point
+):
+    primary = tmp_path / "configured" / "story_board"
+    fallback_root = tmp_path / "system-temp"
+    monkeypatch.setenv("AUTO_SHORTS_OUTPUT_DIR", str(primary.parent))
+    monkeypatch.delenv("OUTPUT_DIR", raising=False)
+    monkeypatch.setattr(auto_shorts.tempfile, "gettempdir", lambda: str(fallback_root))
+
+    if failure_point == "mkdir":
+        original_mkdir = Path.mkdir
+
+        def deny_primary(path, *args, **kwargs):
+            if path == primary:
+                raise PermissionError("read-only output")
+            return original_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", deny_primary)
+    else:
+        primary.mkdir(parents=True)
+        original_temporary_file = auto_shorts.tempfile.TemporaryFile
+
+        def deny_primary_write(*args, **kwargs):
+            if Path(kwargs.get("dir")) == primary:
+                raise PermissionError("read-only output")
+            return original_temporary_file(*args, **kwargs)
+
+        monkeypatch.setattr(
+            auto_shorts.tempfile, "TemporaryFile", deny_primary_write
+        )
+
+    output_dir = auto_shorts.resolve_output_dir(
+        tmp_path / "ignored", channel="story_board"
+    )
+
+    assert output_dir == fallback_root / "auto_shorts_output" / "story_board"
+    test_file = output_dir / "write-check"
+    test_file.write_text("writable", encoding="utf-8")
+    assert test_file.read_text(encoding="utf-8") == "writable"
+
+
+def test_story_board_runner_uses_writable_fallback_and_keeps_profile_voice(
+    tmp_path, monkeypatch, fake_gemini_sdk
+):
+    base_config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profiles = dict(base_config.channels)
+    restricted_dir = tmp_path / "restricted" / "story_board"
+    profiles["story_board"] = replace(
+        profiles["story_board"],
+        output_dir=restricted_dir,
+        notifications_enabled=False,
+    )
+    config = replace(
+        base_config,
+        default_channel="story_board",
+        output_dir=tmp_path,
+        channels=profiles,
+    )
+    fallback_root = tmp_path / "system-temp"
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("AUTO_SHORTS_OUTPUT_DIR", raising=False)
+    monkeypatch.delenv("OUTPUT_DIR", raising=False)
+    monkeypatch.setattr(
+        auto_shorts.tempfile, "gettempdir", lambda: str(fallback_root)
+    )
+    original_mkdir = Path.mkdir
+
+    def deny_restricted_output(path, *args, **kwargs):
+        if path == restricted_dir:
+            raise PermissionError("read-only output")
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", deny_restricted_output)
+
+    result = run_story(
+        config,
+        channel="story_board",
+        topic="A loyal analyst earns recognition",
+        force=True,
+        script_only=True,
+    )
+
+    expected_output = fallback_root / "auto_shorts_output" / "story_board"
+    assert result is not None
+    assert result.channel == "story_board"
+    assert result.run_dir.is_relative_to(expected_output)
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["audio_voice"] == "onyx"
+
+
 def test_cli_passes_channel_topic_and_run_modes(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     config_path.write_text("auto_shorts:\n  enabled: false\n", encoding="utf-8")
