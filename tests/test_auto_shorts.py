@@ -14,6 +14,7 @@ import pytest
 from PIL import Image
 
 import yt_trends.auto_shorts as auto_shorts
+from yt_trends.llm import FallbackLlm, GeminiClient
 from yt_trends.auto_shorts import (
     AutoShortsConfig,
     AutoShortsError,
@@ -30,6 +31,7 @@ from yt_trends.auto_shorts import (
     run_story,
     select_channel,
 )
+from yt_trends.auto_shorts.models import GEMINI_STORY_SCHEMA
 
 
 @pytest.fixture(autouse=True)
@@ -1316,7 +1318,63 @@ def test_story_board_generation_prompt_uses_workplace_comeback_arc():
     ):
         assert phrase in " ".join(client.prompt.split())
     assert "Nia" in profile.character_style_anchor
-    assert client.response_schema is auto_shorts.StructuredStory
+    assert client.response_schema == GEMINI_STORY_SCHEMA
+
+
+def test_gemini_story_schema_uses_only_basic_unbounded_types():
+    def walk(schema):
+        unsupported = {
+            "$ref", "$defs", "minItems", "maxItems", "minLength", "maxLength", "enum"
+        }
+        assert not unsupported.intersection(schema)
+        assert schema.get("type") in {"OBJECT", "ARRAY", "STRING", "INTEGER"}
+        for value in schema.get("properties", {}).values():
+            walk(value)
+        if "items" in schema:
+            walk(schema["items"])
+
+    walk(GEMINI_STORY_SCHEMA)
+    assert GEMINI_STORY_SCHEMA["properties"]["characters"]["items"]["type"] == "OBJECT"
+    scene_properties = GEMINI_STORY_SCHEMA["properties"]["scenes"]["items"]["properties"]
+    assert scene_properties["characters_present"]["items"] == {"type": "STRING"}
+
+
+def test_story_generation_validates_json_mode_after_schema_http_400():
+    config = load_config(Path(__file__).parents[1] / "config.yaml")
+    profile = select_channel(config, "story_board")
+
+    class SchemaRejected(Exception):
+        code = 400
+        message = "structured schema rejected"
+        details = [{"field": "responseSchema"}]
+        response = SimpleNamespace(text='{"error":{"status":"INVALID_ARGUMENT"}}')
+
+    class Models:
+        calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["config"].response_schema is not None:
+                raise SchemaRejected()
+            return SimpleNamespace(text=structured_story_response())
+
+    models = Models()
+    llm = FallbackLlm([
+        GeminiClient(
+            "test-key",
+            profile.gemini_model,
+            0.6,
+            sdk_client=SimpleNamespace(models=models),
+        )
+    ])
+
+    story = auto_shorts.generate_story(llm, profile, topic="A loyal employee")
+
+    assert story.title == "The Quiet Signal"
+    assert len(story.scenes) == 10
+    assert models.calls[0]["config"].response_schema == GEMINI_STORY_SCHEMA
+    assert models.calls[1]["config"].response_schema is None
+    assert models.calls[1]["config"].response_mime_type == "application/json"
 
 
 def test_structured_scene_prompt_uses_locked_characters_and_static_environment():
@@ -1894,7 +1952,7 @@ def test_sample_20s_generates_comic_script_and_caps_video_to_20_seconds(
     assert "Each on-screen caption should be 2-8 words" in prompt
     assert "summarize its own narration beat" in prompt
     assert "2D comic story" in prompt
-    assert config.response_schema is auto_shorts.StructuredStory
+    assert config.response_schema == GEMINI_STORY_SCHEMA
     assert len(image_calls) == 4
     assert all("2D comic panel" in image_prompt for image_prompt in image_calls)
     assert render_args == {"duration": 20.0, "measured": 22.0, "max_seconds": 20}

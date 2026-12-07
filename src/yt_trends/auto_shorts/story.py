@@ -9,6 +9,7 @@ from ..llm import FallbackLlm, LlmError
 from .models import (
     AutoShortsError,
     ChannelProfile,
+    GEMINI_STORY_SCHEMA,
     GeneratedTopic,
     LockedCharacter,
     StoryScene,
@@ -285,7 +286,7 @@ Use original characters and dialogue; do not copy any existing video's plot or l
     try:
         structured_call = getattr(client, "complete_structured_json", None)
         data = (
-            structured_call(prompt, StructuredStory)
+            structured_call(prompt, GEMINI_STORY_SCHEMA)
             if structured_call is not None
             else client.complete_json(prompt)
         )

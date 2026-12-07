@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Mapping, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 
 class AutoShortsError(RuntimeError):
@@ -45,35 +45,43 @@ class GoogleDriveUploadError(AutoShortsError):
 class LockedCharacter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=48)
-    description: str = Field(min_length=1, max_length=260)
+    name: str
+    description: str
+
+    @field_validator("name")
+    @classmethod
+    def name_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 48:
+            raise ValueError("character name must contain 1-48 characters")
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def description_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 260:
+            raise ValueError("character description must contain 1-260 characters")
+        return value
 
 
-StoryStage = Literal[
-    "earned_value",
-    "conflict",
-    "hidden_proof",
-    "client_fallout",
-    "reversal",
-    "payoff",
-    "reversal_payoff",
-]
+StoryStage = str
 
 
 class StructuredScene(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    scene_number: int = Field(ge=1)
+    scene_number: int
     stage: StoryStage
-    narration: str = Field(min_length=1, max_length=420)
-    caption: str = Field(min_length=1, max_length=72)
-    characters_present: list[str] = Field(min_length=2, max_length=6)
-    camera_framing: str = Field(min_length=1, max_length=120)
-    scene_action_and_lighting: str = Field(min_length=1, max_length=420)
+    narration: str
+    caption: str
+    characters_present: list[str]
+    camera_framing: str
+    scene_action_and_lighting: str
 
     @field_validator("narration")
     @classmethod
     def narration_is_at_most_two_sentences(cls, value: str) -> str:
+        if not 1 <= len(value) <= 420:
+            raise ValueError("narration must contain 1-420 characters")
         sentence_ends = sum(value.count(mark) for mark in ".!?")
         if sentence_ends > 2:
             raise ValueError("narration must contain one or two concise sentences")
@@ -82,23 +90,85 @@ class StructuredScene(BaseModel):
     @field_validator("caption")
     @classmethod
     def caption_is_short(cls, value: str) -> str:
+        if not 1 <= len(value) <= 72:
+            raise ValueError("caption must contain 1-72 characters")
         if len(value.split()) > 8:
             raise ValueError("captions must contain no more than eight words")
         return value.strip()
+
+    @field_validator("scene_number")
+    @classmethod
+    def scene_number_is_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("scene_number must be positive")
+        return value
+
+    @field_validator("characters_present")
+    @classmethod
+    def characters_present_is_valid(cls, value: list[str]) -> list[str]:
+        if not 2 <= len(value) <= 6:
+            raise ValueError("characters_present must contain 2-6 names")
+        return value
+
+    @field_validator("camera_framing")
+    @classmethod
+    def camera_framing_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 120:
+            raise ValueError("camera_framing must contain 1-120 characters")
+        return value
+
+    @field_validator("scene_action_and_lighting")
+    @classmethod
+    def scene_action_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 420:
+            raise ValueError("scene_action_and_lighting must contain 1-420 characters")
+        return value
 
 
 class StructuredStory(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    title: str = Field(min_length=1, max_length=100)
-    premise: str = Field(min_length=1, max_length=360)
-    setting: str = Field(min_length=1, max_length=240)
-    art_style: str = Field(min_length=1, max_length=220)
-    characters: list[LockedCharacter] = Field(min_length=2, max_length=6)
-    scenes: list[StructuredScene] = Field(min_length=3, max_length=14)
+    title: str
+    premise: str
+    setting: str
+    art_style: str
+    characters: list[LockedCharacter]
+    scenes: list[StructuredScene]
+
+    @field_validator("title")
+    @classmethod
+    def title_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 100:
+            raise ValueError("title must contain 1-100 characters")
+        return value
+
+    @field_validator("premise")
+    @classmethod
+    def premise_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 360:
+            raise ValueError("premise must contain 1-360 characters")
+        return value
+
+    @field_validator("setting")
+    @classmethod
+    def setting_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 240:
+            raise ValueError("setting must contain 1-240 characters")
+        return value
+
+    @field_validator("art_style")
+    @classmethod
+    def art_style_is_valid(cls, value: str) -> str:
+        if not 1 <= len(value) <= 220:
+            raise ValueError("art_style must contain 1-220 characters")
+        return value
 
     @model_validator(mode="after")
     def scenes_use_locked_characters(self) -> StructuredStory:
+        if not 2 <= len(self.characters) <= 6:
+            raise ValueError("characters must contain 2-6 entries")
+        if not 3 <= len(self.scenes) <= 14:
+            raise ValueError("scenes must contain 3-14 entries")
         names = [character.name for character in self.characters]
         if len(set(name.casefold() for name in names)) != len(names):
             raise ValueError("character names must be unique")
@@ -111,6 +181,63 @@ class StructuredStory(BaseModel):
             if len({name.casefold() for name in scene.characters_present}) < 2:
                 raise ValueError("each scene must include at least two distinct characters")
         return self
+
+
+GEMINI_STORY_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "title": {"type": "STRING"},
+        "premise": {"type": "STRING"},
+        "setting": {"type": "STRING"},
+        "art_style": {"type": "STRING"},
+        "characters": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "name": {"type": "STRING"},
+                    "description": {"type": "STRING"},
+                },
+                "required": ["name", "description"],
+            },
+        },
+        "scenes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "scene_number": {"type": "INTEGER"},
+                    "stage": {"type": "STRING"},
+                    "narration": {"type": "STRING"},
+                    "caption": {"type": "STRING"},
+                    "characters_present": {
+                        "type": "ARRAY",
+                        "items": {"type": "STRING"},
+                    },
+                    "camera_framing": {"type": "STRING"},
+                    "scene_action_and_lighting": {"type": "STRING"},
+                },
+                "required": [
+                    "scene_number",
+                    "stage",
+                    "narration",
+                    "caption",
+                    "characters_present",
+                    "camera_framing",
+                    "scene_action_and_lighting",
+                ],
+            },
+        },
+    },
+    "required": [
+        "title",
+        "premise",
+        "setting",
+        "art_style",
+        "characters",
+        "scenes",
+    ],
+}
 
 
 @dataclass(frozen=True)

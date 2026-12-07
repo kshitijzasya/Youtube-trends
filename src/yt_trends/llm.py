@@ -26,6 +26,10 @@ _sleep = time.sleep          # patched in tests
 class LlmError(RuntimeError):
     """Raised when no provider returned usable JSON."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class JsonLlm(Protocol):
     """Anything that turns a prompt into a JSON object."""
@@ -65,6 +69,22 @@ def _gemini_error_status(exc: Exception) -> int | None:
         return int(status) if status is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _gemini_error_fields(exc: Exception) -> dict:
+    """Return useful error details without exposing request or response headers."""
+    fields = {
+        key: value
+        for key in ("message", "details", "errors", "status", "code")
+        if (value := getattr(exc, key, None)) is not None
+    }
+    response = getattr(exc, "response", None)
+    if response is not None:
+        for key in ("status_code", "status", "text", "data"):
+            value = getattr(response, key, None)
+            if value is not None:
+                fields[f"response.{key}"] = value
+    return fields
 
 
 def _is_network_error(exc: Exception) -> bool:
@@ -124,8 +144,17 @@ class GeminiClient:
         return self._complete_json(prompt)
 
     def complete_structured_json(self, prompt: str, response_schema) -> dict:
-        """Call Gemini with a provider-enforced JSON response schema."""
-        return self._complete_json(prompt, response_schema=response_schema)
+        """Prefer provider-enforced schema, falling back to validated JSON mode on HTTP 400."""
+        try:
+            return self._complete_json(prompt, response_schema=response_schema)
+        except LlmError as exc:
+            if exc.status_code != 400:
+                raise
+            log.warning(
+                "%s rejected the structured response schema (HTTP 400); retrying in JSON mode",
+                self.name,
+            )
+            return self._complete_json(prompt)
 
     def _complete_json(self, prompt: str, response_schema=None) -> dict:
         for attempt in range(1, len(RETRY_DELAYS) + 2):
@@ -149,11 +178,21 @@ class GeminiClient:
                 raise
             except Exception as exc:
                 status = _gemini_error_status(exc)
+                if status == 400:
+                    log.error(
+                        "%s received HTTP 400: %s; response_fields=%s",
+                        self.name,
+                        str(exc),
+                        _gemini_error_fields(exc),
+                    )
                 retryable = status in RETRY_STATUSES or _is_network_error(exc)
                 if not retryable or attempt == len(RETRY_DELAYS) + 1:
                     error = f"HTTP {status}" if status is not None else type(exc).__name__
                     suffix = f" (after {attempt} attempts)" if attempt > 1 else ""
-                    raise LlmError(f"{self.name}: request failed ({error}){suffix}") from None
+                    raise LlmError(
+                        f"{self.name}: request failed ({error}){suffix}",
+                        status_code=status,
+                    ) from None
                 wait = _retry_wait(exc, RETRY_DELAYS[attempt - 1])
                 log.info(
                     "%s request failed; retrying in %ss (attempt %d/%d)",

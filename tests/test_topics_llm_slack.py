@@ -156,10 +156,12 @@ def test_build_llm_respects_keys_and_order(monkeypatch):
 
 
 class FakeGenAIError(Exception):
-    def __init__(self, code, headers=None):
-        super().__init__(f"HTTP {code}")
+    def __init__(self, code, headers=None, message=None, details=None, response_text=None):
+        super().__init__(message or f"HTTP {code}")
         self.code = code
-        self.response = SimpleNamespace(headers=headers or {})
+        self.message = message or f"HTTP {code}"
+        self.details = details
+        self.response = SimpleNamespace(headers=headers or {}, text=response_text)
 
 
 class FakeGenAIModels:
@@ -212,6 +214,32 @@ def test_client_errors_are_not_retried(no_sleep):
     with pytest.raises(LlmError, match="HTTP 400"):
         GeminiClient("k", "m", 0.4, sdk_client=client).complete_json("p")
     assert no_sleep == []
+
+
+def test_structured_http_400_logs_details_and_falls_back_to_json_mode(caplog):
+    schema = {"type": "OBJECT", "properties": {"ok": {"type": "BOOLEAN"}}}
+    client = FakeGenAIClient(
+        FakeGenAIError(
+            400,
+            message="Invalid response schema",
+            details=[{"field": "responseSchema.properties.ok"}],
+            response_text='{"error":{"status":"INVALID_ARGUMENT"}}',
+        ),
+        sdk_response('{"ok": true}'),
+    )
+
+    result = GeminiClient("k", "m", 0.4, sdk_client=client).complete_structured_json(
+        "p", schema
+    )
+
+    assert result == {"ok": True}
+    assert len(client.models.calls) == 2
+    assert client.models.calls[0]["config"].response_schema == schema
+    assert client.models.calls[1]["config"].response_schema is None
+    assert client.models.calls[1]["config"].response_mime_type == "application/json"
+    assert "Invalid response schema" in caplog.text
+    assert "responseSchema.properties.ok" in caplog.text
+    assert "INVALID_ARGUMENT" in caplog.text
 
 
 def test_retry_after_header_is_respected_and_capped(no_sleep):
