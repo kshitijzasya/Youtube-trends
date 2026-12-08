@@ -402,7 +402,9 @@ def test_output_directory_falls_back_to_temporary_storage(
     tmp_path, monkeypatch, failure_point
 ):
     primary = tmp_path / "configured" / "story_board"
+    local_output = Path("output") / "story_board"
     fallback_root = tmp_path / "system-temp"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("AUTO_SHORTS_OUTPUT_DIR", str(primary.parent))
     monkeypatch.delenv("OUTPUT_DIR", raising=False)
     monkeypatch.setattr(auto_shorts.tempfile, "gettempdir", lambda: str(fallback_root))
@@ -411,17 +413,18 @@ def test_output_directory_falls_back_to_temporary_storage(
         original_mkdir = Path.mkdir
 
         def deny_primary(path, *args, **kwargs):
-            if path == primary:
+            if path in {primary, local_output}:
                 raise PermissionError("read-only output")
             return original_mkdir(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "mkdir", deny_primary)
     else:
         primary.mkdir(parents=True)
+        local_output.mkdir(parents=True)
         original_temporary_file = auto_shorts.tempfile.TemporaryFile
 
         def deny_primary_write(*args, **kwargs):
-            if Path(kwargs.get("dir")) == primary:
+            if Path(kwargs.get("dir")) in {primary, local_output}:
                 raise PermissionError("read-only output")
             return original_temporary_file(*args, **kwargs)
 
@@ -433,7 +436,7 @@ def test_output_directory_falls_back_to_temporary_storage(
         tmp_path / "ignored", channel="story_board"
     )
 
-    assert output_dir == fallback_root / "auto_shorts_output" / "story_board"
+    assert output_dir == fallback_root / "yt_trends_output" / "story_board"
     test_file = output_dir / "write-check"
     test_file.write_text("writable", encoding="utf-8")
     assert test_file.read_text(encoding="utf-8") == "writable"
@@ -457,6 +460,8 @@ def test_story_board_runner_uses_writable_fallback_and_keeps_profile_voice(
         channels=profiles,
     )
     fallback_root = tmp_path / "system-temp"
+    local_output = Path("output") / "story_board"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.delenv("AUTO_SHORTS_OUTPUT_DIR", raising=False)
     monkeypatch.delenv("OUTPUT_DIR", raising=False)
@@ -466,7 +471,7 @@ def test_story_board_runner_uses_writable_fallback_and_keeps_profile_voice(
     original_mkdir = Path.mkdir
 
     def deny_restricted_output(path, *args, **kwargs):
-        if path == restricted_dir:
+        if path in {restricted_dir, local_output}:
             raise PermissionError("read-only output")
         return original_mkdir(path, *args, **kwargs)
 
@@ -480,7 +485,7 @@ def test_story_board_runner_uses_writable_fallback_and_keeps_profile_voice(
         script_only=True,
     )
 
-    expected_output = fallback_root / "auto_shorts_output" / "story_board"
+    expected_output = fallback_root / "yt_trends_output" / "story_board"
     assert result is not None
     assert result.channel == "story_board"
     assert result.run_dir.is_relative_to(expected_output)

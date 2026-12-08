@@ -212,6 +212,12 @@ python auto_shorts.py --config config.yaml --channel new_channel --sample-20s
 python auto_shorts.py --config config.yaml --channel new_channel --dry-run
 ```
 
+Outputs use the configured `auto_shorts.output_dir` or channel `output_dir`. Set
+`AUTO_SHORTS_OUTPUT_DIR` (or `OUTPUT_DIR`) to override the base; channel output is placed beneath
+`<base>/<channel>`. If the configured or overridden path cannot be created or written, the generator
+tries `./output/<channel>` and then uses a channel-specific directory under the system temporary
+directory (for example, `/tmp/yt_trends_output/story_board`).
+
 Pollinations defaults live in the top-level `pollinations` section; channel-specific niche, style,
 character anchor, Gemini model override, Pollinations image/audio models, voice, image limit, and output directory live under
 `auto_shorts.channels`. The included `new_channel` and `story_board` profiles use separate output
@@ -278,10 +284,7 @@ endpoints. Bind to localhost or protect the service at a trusted network layer; 
 generation endpoints publicly, since callers can consume API quota. Pillow validates the reference
 image locally; Gemini uses it only to create visual text guidance, while Pollinations generates the
 video media. Completed videos are available from the page's download link and remain in the
-`story_board` run directory. To choose a writable output base, set `AUTO_SHORTS_OUTPUT_DIR` (or
-`OUTPUT_DIR`); channel output is placed beneath `<base>/<channel>`. Otherwise the configured output
-directory is used, with inaccessible paths falling back to a directory under the system temporary
-directory (for example, `/tmp/auto_shorts_output/story_board`).
+`story_board` run directory.
 
 Pollinations scene images are retried when appropriate and validated with Pillow. If any beat
 still has a missing, corrupt, empty, or flat image, the run is marked failed before voiceover or

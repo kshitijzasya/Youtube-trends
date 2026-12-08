@@ -91,10 +91,12 @@ def output_dir_candidates(
     primary = Path(override).expanduser() if override else Path(configured_dir).expanduser()
     if override and channel_dir:
         primary /= channel_dir
-    fallback = Path(tempfile.gettempdir()) / "auto_shorts_output"
+    local_output = Path("output")
+    fallback = Path(tempfile.gettempdir()) / "yt_trends_output"
     if channel_dir:
+        local_output /= channel_dir
         fallback /= channel_dir
-    return (primary,) if primary == fallback else (primary, fallback)
+    return tuple(dict.fromkeys((primary, local_output, fallback)))
 
 
 def _ensure_writable_output_dir(path: Path) -> None:
@@ -115,8 +117,7 @@ def resolve_output_dir(
                 _ensure_writable_output_dir(candidate / "runs")
             if index:
                 log.warning(
-                    "Output directory %s is not writable; using temporary directory %s",
-                    candidates[0],
+                    "Preferred output directories are not writable; using fallback directory %s",
                     candidate,
                 )
             return candidate
